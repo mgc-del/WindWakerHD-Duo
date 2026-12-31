@@ -1,10 +1,10 @@
 <img src="Icon.png" width="88" alt="">
 
-# Wind Waker HD · Duo
+# Wind Waker HD for iPhone Duo
 
 **Unofficial · iOS 16+ · ARM64 · Builder beta 2**
 
-Use both halves of the Duo for the TV and GamePad, or choose Wii U Pro Controller for a single full-screen view. The 60 FPS option interpolates between 30 game updates per second.
+Use the iPhone Duo’s display for both the TV and GamePad, or choose Wii U Pro Controller mode for full-screen gameplay. The 60 FPS option interpolates between 30 game updates per second.
 
 [**Download Mac builder**](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.2/DuoBuilder-macOS.zip) · [Windows preview](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.2/DuoBuilder-Windows-preview.zip) · [Checksums](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.2/SHA256SUMS.txt)
 
