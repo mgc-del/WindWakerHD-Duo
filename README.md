@@ -8,7 +8,15 @@ Use both halves of the Duo for the TV and GamePad, or choose Wii U Pro Controlle
 
 **Build on your own Mac.** This repository contains source changes and a build helper. You supply your own USA Wii U copy. The resulting executable contains recompiled game code even if the content folder is removed. Keep your entire local build private.
 
-![Early gameplay on the development build](Gameplay.png)
+<p align="center">
+  <a href="Gameplay.png"><img src="Gameplay.png" width="49%" alt="Landscape gameplay on the Duo"></a>
+  <a href="Portrait.png"><img src="Portrait.png" width="24%" alt="Portrait dual-screen layout on the Duo"></a>
+  <a href="Swapped.png"><img src="Swapped.png" width="24%" alt="Portrait with screen order reversed"></a><br>
+  <a href="Inset25.png"><img src="Inset25.png" width="49%" alt="GamePad inset at 25%"></a>
+  <a href="Inset60.png"><img src="Inset60.png" width="49%" alt="GamePad inset at 60%"></a>
+</p>
+
+*Duo development build. The top row shows full-screen gameplay and both portrait layouts. The bottom row compares the 25% and 60% GamePad insets.*
 
 ## Quick start
 
@@ -44,4 +52,4 @@ The no-game iOS shell compiled and 154,560 layout cases passed. The development 
 
 Based on [cheemu21’s iOS port](https://github.com/cheemu21/kid-with-sister-hd-ios-port/tree/d2f72324a8f5ec445aaebfb45d563a3edc6f9d75). [Credits](CREDITS.md) · [MPL 2.0](LICENSE). The source patches retain the upstream license. This independent project has no affiliation with Nintendo or the upstream teams.
 
-The game screenshot illustrates the development build. Game imagery and names belong to their respective owners. The code license does not grant rights to the artwork.
+Game imagery and names belong to their respective owners. The code license does not grant rights to the artwork.
