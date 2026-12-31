@@ -1,7 +1,9 @@
-# Wind Waker HD Duo · v0.1.0-beta.1
+# Wind Waker HD Duo · Personal IPA builders
 
-Source-only preview for iOS. Includes portrait and landscape GamePad layouts, Pro Controller mode, optional frame interpolation and graphics controls.
+Use your own supported USA Wii U game. The builders download pinned public source and process your game locally. Sign the resulting IPA yourself and keep it private.
 
-Download the source ZIP. Start with `bash build.sh --check` on a Mac with Xcode, CMake and Python 3. See the README for personal builds using a supported USA game dump. No IPA, game data, generated game code or keys are distributed.
+- **DuoBuilder-macOS.zip** — recommended. Universal SwiftUI app for macOS 13+. Requires full Xcode with the iOS SDK, CMake, Git and Python 3. Ad hoc signed, without Apple notarization. Extract and select the game and destination. Choose **Build IPA**.
+- **DuoBuilder-Windows-preview.zip** — experimental. Extract and run **Launch.cmd** after [setting up the required tools](https://github.com/mgc-del/WindWakerHD-Duo/blob/v0.1.0-beta.2/builder/WINDOWS.md). Requires an extracted US game, Python, Git, Zig and a Mach-O linker. The backend was exercised on macOS. Native Windows and on-device operation are unverified.
+- **SHA256SUMS.txt** — hashes for the two builder downloads.
 
-The no-game shell and geometry tests passed. Full progression and sustained thermal performance are unverified.
+Full and lightweight Mac packages were tested with an extracted game. Fresh installs, gameplay with the new outputs and WUD/WUX input were not tested. Back up saves and keep a working installation. See [setup and limitations](https://github.com/mgc-del/WindWakerHD-Duo/tree/v0.1.0-beta.2#build-your-ipa).

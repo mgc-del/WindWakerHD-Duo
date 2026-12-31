@@ -1,0 +1,9 @@
+#define fabs __builtin_fabs
+#define ceil __builtin_ceil
+#define floor __builtin_floor
+#define fma __builtin_fma
+#define isnan __builtin_isnan
+#define nearbyint __builtin_nearbyint
+#define round __builtin_round
+#define sqrt __builtin_sqrt
+#define trunc __builtin_trunc

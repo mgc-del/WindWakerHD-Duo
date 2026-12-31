@@ -2,11 +2,13 @@
 
 # Wind Waker HD · Duo
 
-**Unofficial · iOS 16+ · ARM64 · Source release**
+**Unofficial · iOS 16+ · ARM64 · Builder beta 2**
 
 Use both halves of the Duo for the TV and GamePad, or choose Wii U Pro Controller for a single full-screen view. The 60 FPS option interpolates between 30 game updates per second.
 
-**Build on your own Mac.** This repository contains source changes and a build helper. You supply your own USA Wii U copy. The resulting executable contains recompiled game code even if the content folder is removed. Keep your entire local build private.
+[**Download Mac builder**](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.2/DuoBuilder-macOS.zip) · [Windows preview](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.2/DuoBuilder-Windows-preview.zip) · [Checksums](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.2/SHA256SUMS.txt)
+
+Build a personal iPhone IPA from your own USA Wii U copy. Your game stays on your computer. Even the lightweight IPA contains recompiled game code, so keep it private.
 
 <p align="center">
   <a href="Gameplay.png"><img src="Gameplay.png" width="49%" alt="Landscape gameplay on the Duo"></a>
@@ -18,7 +20,24 @@ Use both halves of the Duo for the TV and GamePad, or choose Wii U Pro Controlle
 
 *Duo development build. The top row shows full-screen gameplay and both portrait layouts. The bottom row compares the 25% and 60% GamePad insets.*
 
-## Quick start
+## Build your IPA
+
+### Mac · recommended
+
+1. On macOS 13 or newer, install full Xcode with iOS support, open it once and select its command line tools. Install Python 3.9+, Git and [CMake](https://cmake.org/download/) 3.20+ (CMake.app in Applications or a command line install). Allow 10 GB free for temporary files and output.
+2. Unzip the Mac download and open **Duo Builder**. It is ad hoc signed and not notarized. If macOS blocks it, you can build from the reviewed source with `bash builder/package-mac.sh` and find the app under `dist/`.
+3. Choose the extracted USA folder containing `code/cking.rpx`, `content` and `meta/meta.xml` (title ID `0005000010143500`). WUD/WUX input also requires pycryptodome in the Python environment used by the app and your own keys as described in the [upstream instructions](https://github.com/cheemu21/kid-with-sister-hd-ios-port/tree/d2f72324a8f5ec445aaebfb45d563a3edc6f9d75#requirements).
+4. Choose the output directory and click **Build IPA**. Leave the builder open. It downloads pinned source from GitHub and builds locally. Click **Reveal** when verification finishes. Each run uses a unique output folder.
+
+### Windows · experimental
+
+Follow [Windows setup](builder/WINDOWS.md), then double-click **Launch.cmd** in the extracted Windows download. Choose the game and output folders. This preview uses an engine compiled without a game, Zig Clang for your game code and LLVM LLD for linking. It requires no Xcode installation on the PC. Only the backend has been tested on a Mac. The Windows UI and a Windows-hosted build remain unverified.
+
+### Signing and saves
+
+Sign with your own sideloading setup. Back up your saves and use a separate test installation before replacing a working app. A changed bundle ID creates a separate container. A signing tool can change memory entitlements. With **Lightweight IPA**, copy the extracted folder into the app’s Documents as `game` after installation. Check that `Documents/game/code/cking.rpx` exists. The full version includes the files.
+
+## Mac command line alternative
 
 Install Xcode with the iPhoneOS SDK, Git, CMake 3.20+ and Python 3. Allow at least 5 GB of free disk space per build, plus room for your game. Download and extract this repository's source ZIP, then open Terminal in the extracted directory.
 
@@ -48,7 +67,7 @@ Skippable story scenes use 16:9 framing. If you see artifacts, compare the same 
 
 ## Testing and attribution
 
-The no-game iOS shell compiled and 154,560 layout cases passed. The development build has limited gameplay coverage. The complete personal build path from this release still needs a clean test with a user-owned dump. [Report an issue](REPORTING.md).
+The no-game iOS shell compiled and 154,560 layout cases passed. The development build has limited gameplay coverage. Full and lightweight Mac IPAs passed archive and signature checks with an extracted USA copy. The lightweight app path was exercised through the packaged builder’s command mode. Disc-image input, fresh installation and gameplay with these outputs remain untested. [Report an issue](REPORTING.md).
 
 Based on [cheemu21’s iOS port](https://github.com/cheemu21/kid-with-sister-hd-ios-port/tree/d2f72324a8f5ec445aaebfb45d563a3edc6f9d75). [Credits](CREDITS.md) · [MPL 2.0](LICENSE). The source patches retain the upstream license. This independent project has no affiliation with Nintendo or the upstream teams.
 

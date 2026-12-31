@@ -20,3 +20,8 @@
 *.gci
 *.sav
 .DS_Store
+
+__pycache__/
+*.pyc
+*.ipa.tmp
+/builder/cross/engine/
