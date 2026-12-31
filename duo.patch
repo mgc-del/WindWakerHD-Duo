@@ -1,0 +1,1300 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2a2c053..1fae8ac 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -148,6 +148,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+     "-framework UniformTypeIdentifiers" "-framework GameController" "-framework AudioToolbox" "-framework AVFoundation"
+     "-framework CoreHaptics" compression)
+   if(WWHD_IOS_NO_GAME)
++    set_property(SOURCE runtime/src/ios/ios_app.mm APPEND PROPERTY COMPILE_DEFINITIONS WWHD_NO_GAME=1)
+     # compile check / shell test: the game functions the runtime names become stubs that abort (the
+     # app starts, finds no game and says so)
+     set(GAME_NAMES "")
+diff --git a/Testing/geometry.cpp b/Testing/geometry.cpp
+new file mode 100644
+index 0000000..624e64c
+--- /dev/null
++++ b/Testing/geometry.cpp
+@@ -0,0 +1,77 @@
++#include "../runtime/src/ios/duo_layout.h"
++#include <cassert>
++#include <cmath>
++#include <cstdio>
++int main() {
++    assert(duo::padPercent(0)==35 && duo::padPercent(44)==35);
++    assert(duo::nextWidth(60)==25);
++    for (int initial : {duo::Fit,25,30,35,40,45}) assert(duo::nextWidth(initial)==60);
++    for (int mode : {duo::TVTop,duo::PadTop}) {
++        auto pair=duo::layout(CGRectMake(0,0,669,951),mode,false,25,3);
++        assert(pair.pad.size.width==669 && pair.pad.size.height*3==1128);
++        assert(pair.tv.size.width==669 && pair.tv.size.height*3==1725);
++        assert(CGRectEqualToRect(pair.pad,duo::picture(pair.pad)));
++    }
++    int count=0;
++    for (int w=231; w<2050; w+=23)
++    for (int h=247; h<1650; h+=31)
++    for (int m : {duo::TVTop,duo::PadTop,duo::Docked})
++    for (int percent : {duo::Fit,25,30,35,40,45,60})
++    for (bool swap : {false,true}) {
++        CGRect area = CGRectMake(31,59,w,h);
++        auto [tv,pad] = duo::layout(area,m,swap,percent);
++        constexpr double eps=1e-7;
++        assert(tv.size.width==w && tv.size.height>0 && pad.size.height>0);
++        assert(fabs(CGRectGetMidX(pad)-CGRectGetMidX(area))<eps);
++        assert(CGRectContainsRect(CGRectInset(area,-eps,-eps),pad));
++        if (m==duo::Docked) {
++            assert(CGRectEqualToRect(tv,area));
++            assert(fabs(pad.size.width/pad.size.height-duo::padAspect)<eps);
++            assert(swap ? pad.origin.y==area.origin.y : fabs(CGRectGetMaxY(pad)-CGRectGetMaxY(area))<eps);
++            auto play = duo::controlArea(area,swap);
++            if (percent==duo::Fit && h>play.size.height) {
++                assert(fabs(pad.size.height-std::min(h-play.size.height,.45*play.size.height))<eps);
++            } else {
++                int effective = percent==duo::Fit ? 25 : percent;
++                assert(fabs(pad.size.width-std::min(w*effective/100.,h*.70*duo::padAspect))<eps);
++            }
++            auto largest = duo::layout(area,m,swap,60);
++            CGRect button=duo::buttonFrame(area,largest,swap);
++            if (h-play.size.height >= 44 && w-largest.pad.size.width >= 152)
++                assert(!CGRectIsEmpty(button));
++            if (!CGRectIsEmpty(button)) {
++                assert(CGRectGetMinX(button)>=CGRectGetMaxX(pad)-eps);
++                assert(button.size.width>=44 && button.size.height>=44);
++                assert(CGRectContainsRect(area,button));
++                assert(!CGRectIntersectsRect(play,button) && !CGRectIntersectsRect(pad,button));
++            }
++        } else {
++            auto top=m==duo::PadTop ? pad : tv;
++            auto bottom=m==duo::PadTop ? tv : pad;
++            assert(fabs(CGRectGetMaxY(top)-CGRectGetMinY(bottom))<eps);
++            assert(fabs(CGRectGetMinY(top)-CGRectGetMinY(area))<eps);
++            assert(fabs(CGRectGetMaxY(bottom)-CGRectGetMaxY(area))<eps);
++            if (h>=w) assert(pad.size.width==w);
++            assert(fabs(pad.size.width/duo::padAspect-pad.size.height)<=.5+eps);
++        }
++        CGRect bounds = CGRectMake(area.origin.x,area.origin.y,w,h+34);
++        CGRect visible = duo::padFrame(pad,bounds,m,swap);
++        if (m == duo::Docked && !swap) {
++            assert(fabs(CGRectGetMaxY(visible)-CGRectGetMaxY(bounds))<eps);
++            assert(fabs(visible.origin.y-pad.origin.y-34)<eps);
++            assert(CGSizeEqualToSize(visible.size,pad.size));
++        } else assert(CGRectEqualToRect(visible,pad));
++        for (CGRect b : {area,pad,visible}) {
++            auto r=duo::picture(b);
++            CGPoint uv;
++            for (double t : {.001,.25,.5,.999}) {
++                assert(duo::map(b,{r.origin.x+t*r.size.width,r.origin.y+(1-t)*r.size.height},uv));
++                assert(fabs(uv.x-t)<1e-8 && fabs(uv.y+t-1)<1e-8);
++            }
++            assert(!duo::map(b,{CGRectGetMidX(r),r.origin.y-.01},uv));
++            assert(!duo::map(b,{r.origin.x-.01,CGRectGetMidY(r)},uv));
++        }
++        count++;
++    }
++    printf("%d cases passed\n",count);
++}
+diff --git a/runtime/src/aspect.cpp b/runtime/src/aspect.cpp
+index 3c59e98..690dbc3 100644
+--- a/runtime/src/aspect.cpp
++++ b/runtime/src/aspect.cpp
+@@ -127,7 +127,11 @@ void set_mode(int m) {
+ void set_window_aspect(float a) {
+     if (!(a > 0.1f && a < 20.0f)) return;
+     // window resizes are continuous; steps of 0.5% keep render targets from being remade every frame
++#ifdef WWHD_IOS
++    float q = a; // UIKit only sends layout changes. Keep the exact display ratio.
++#else
+     float q = std::round(a * 200.0f) / 200.0f;
++#endif
+     if (std::fabs(q - kBase) < 0.006f) q = kBase;  // a 16:9 window (rounded pixel sizes) is 16:9
+     g_window.store(q, std::memory_order_relaxed);
+ }
+@@ -139,6 +143,15 @@ float game() { return g_game; }
+ static uint64_t g_swaps = 0, g_changed_swap = 0;
+ uint64_t game_frame() { return g_swaps; }
+ 
++#ifdef WWHD_IOS
++float initial_frame_aspect() {
++    const float a = requested();
++    g_game = a;
++    LOG("[aspect] initial camera and TV %.4f", a);
++    return a;
++}
++#endif
++
+ float on_swap() {
+     // test aid: WWHD_ASPECT_AT=frame:aspect,... switches the aspect at those swaps (aspect 0 = window)
+     static uint64_t swaps = 0;
+@@ -162,6 +175,17 @@ float on_swap() {
+             else { g_custom = v; set_mode(kCustom); }
+         }
+     float a = requested();
++#ifdef WWHD_IOS
++    // Story masks and subtitles share a fixed 16:9 canvas. Keep the window
++    // preference live so exiting a scene also respects rotations during it.
++    const bool story = skippable_scene();
++    if (story) a = kBase;
++    static bool was_story = false;
++    if (story != was_story) {
++        LOG("[ios-framing] %s at swap %llu", story ? "story" : "layout", (unsigned long long)swaps);
++        was_story = story;
++    }
++#endif
+     bool changed = !same(a, g_game);
+     // the GPU work of the frame being submitted now was built with the camera of the previous
+     // frame (the painter draws the previous pass's lists): render targets follow one swap later
+diff --git a/runtime/src/aspect.h b/runtime/src/aspect.h
+index ccb9aa1..d773397 100644
+--- a/runtime/src/aspect.h
++++ b/runtime/src/aspect.h
+@@ -13,6 +13,9 @@ float requested();                 // what the setting asks for now
+ // main thread, GX2SwapScanBuffers: latch the aspect for the next game frame, update the game's
+ // projections; returns the aspect the render thread should switch to at this swap
+ float on_swap();
++#ifdef WWHD_IOS
++float initial_frame_aspect(); // called once after layer layout, before the game starts
++#endif
+ float game();
+ uint64_t game_frame();                // swaps so far                      // aspect the game draws with this frame
+ // HD layouts: the game thread marks uploads of layout projection matrices and the drawing of layout
+diff --git a/runtime/src/gfx/metal_compat.mm b/runtime/src/gfx/metal_compat.mm
+index 8a0b58a..8410abb 100644
+--- a/runtime/src/gfx/metal_compat.mm
++++ b/runtime/src/gfx/metal_compat.mm
+@@ -1,17 +1,9 @@
+-// Renderer hooks the shared runtime calls that only the Vulkan renderer (runtime/src/vk) implements
+-// in full: the Metal renderer (macOS, iOS) answers with the plain 16:9 behaviour.
++// Remaining Metal compatibility hooks.
+ #include "gx2/gx2.h"
+ #include "metal.h"
+ 
+ namespace gfx {
+ 
+-// wider-than-16:9 TV picture (aspect.cpp): Metal always draws the game's own 16:9 layout
+-void set_frame_aspect(float) {}
+-bool target_aspect_factors(uint32_t, uint32_t, float& kx, float& ky) {
+-    kx = ky = 1.0f;
+-    return false;
+-}
+-
+ // depth peeks (peekz.cpp): no answers are written back, so the sun's lens flare stays hidden as in
+ // the game without the hook
+ void peek_z(const uint32_t*, uint32_t) {}
+diff --git a/runtime/src/gfx/metal_draw.mm b/runtime/src/gfx/metal_draw.mm
+index c024a08..d252d5b 100644
+--- a/runtime/src/gfx/metal_draw.mm
++++ b/runtime/src/gfx/metal_draw.mm
+@@ -127,8 +127,9 @@ static uint64_t hash_regs(const uint32_t* regs, uint32_t first, uint32_t count,
+ static uint32_t g_pool_pos = 0;
+ constexpr uint32_t kPoolChunk = 8 << 20;
+ 
+-static Upload upload(const void* data, uint32_t size) {
+-    size = (size + 255) & ~255u;
++static Upload upload(const void* data, uint32_t bytes) {
++    // Align the GPU allocation only. The source may end at a page boundary.
++    const uint32_t size = (bytes + 255) & ~255u;
+     if (!g_pool_cur || g_pool_pos + size > g_pool_cur.length) {
+         std::lock_guard<std::mutex> lk(g_pool_mutex);
+         if (g_pool_cur) g_pool_used.push_back(g_pool_cur);
+@@ -144,7 +145,9 @@ static Upload upload(const void* data, uint32_t size) {
+         g_pool_pos = 0;
+     }
+     Upload u{g_pool_cur, g_pool_pos};
+-    memcpy((uint8_t*)g_pool_cur.contents + g_pool_pos, data, size);
++    auto* dst = (uint8_t*)g_pool_cur.contents + g_pool_pos;
++    memcpy(dst, data, bytes);
++    if (size > bytes) memset(dst + bytes, 0, size - bytes);
+     g_pool_pos += size;
+     return u;
+ }
+@@ -1377,7 +1380,8 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
+     for (int i = 0; i < 8; i++)
+         if (mask & (1 << i)) colors[i] = color_target(regs, i, &colorSlices[i]);
+     Surface* depth = LatteMRT::GetActiveDepthBufferMask(lcr) ? depth_target(regs, &depthSlice) : nullptr;
+-    uint32_t guestW = colors[0] ? colors[0]->width : 0;  // the game's target size (viewport registers refer to it)
++    const uint32_t guestH = colors[0] ? colors[0]->height : 0;
++    const uint32_t guestW = colors[0] ? colors[0]->width : 0;  // the game's target size (viewport registers refer to it)
+     if (g_hires_redraw) {
+         g_hires_src = colors[0]->addr;
+         colors[0] = hires_surface(g_hires_color, colors[0]);
+@@ -1395,9 +1399,10 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
+     for (auto& c : colors)
+         if (c && (c->tex.width != w || c->tex.height != h)) { c = nullptr; g_skip[SK_DROPPED_COLOR]++; }
+     if (!w) { g_skip[SK_NO_TARGET]++; return; }
+-    if (g_hires_redraw && guestW) {  // the viewport registers describe the game's smaller buffer
++    if (g_hires_redraw && guestW && guestH) {  // the viewport registers describe the game's smaller buffer
+         kx = (float)colors[0]->tex.width / guestW;
+-        ky = kx;
++        // Pro mode expands the TV vertically. Match the AO depth viewport to both axes.
++        ky = (float)colors[0]->tex.height / guestH;
+     }
+     g_target_kx = kx;
+     g_target_ky = ky;
+diff --git a/runtime/src/gfx/metal_main.mm b/runtime/src/gfx/metal_main.mm
+index e7a8233..9f54f5f 100644
+--- a/runtime/src/gfx/metal_main.mm
++++ b/runtime/src/gfx/metal_main.mm
+@@ -16,6 +16,9 @@
+ #include "metal.h"
+ #include "runtime.h"
+ #include "input.h"
++#if defined(WWHD_IOS) && !defined(WWHD_NO_GAME)
++#include "interp.h"
++#endif
+ 
+ // gameplay mods (runtime/src/mods): HUD drawn into the TV image
+ namespace mods { void draw_overlay(id<MTLCommandBuffer> cmd, id<MTLTexture> tex); }
+@@ -607,6 +610,19 @@ static void present(Screen& scr) {
+     id<MTLRenderCommandEncoder> e = [command_buffer() renderCommandEncoderWithDescriptor:rp];
+     float dw = drawable.texture.width, dh = drawable.texture.height;
+     float sa = (float)scr.tex.width / scr.tex.height, da = dw / dh;
++#ifdef WWHD_IOS
++    if (&scr == &R.tv) {
++        static NSUInteger lastW = 0, lastH = 0;
++        if (lastW != scr.tex.width || lastH != scr.tex.height) {
++            lastW = scr.tex.width;
++            lastH = scr.tex.height;
++            LOG("[ios-layout] TV %lux%lu on %.0fx%.0f at frame %llu", (unsigned long)lastW,
++                (unsigned long)lastH, dw, dh, (unsigned long long)R.frame);
++        }
++    }
++#endif
++    // Internal target sizes are whole pixels. Ignore subpixel rounding at presentation.
++    if (std::abs(sa / da - 1.0f) < 0.0015f) sa = da;
+     float rect[4] = {0, 0, 1, 1};
+     if (da > sa) { rect[2] = sa / da; rect[0] = (1 - rect[2]) / 2; }
+     else { rect[3] = da / sa; rect[1] = (1 - rect[3]) / 2; }
+@@ -619,6 +635,27 @@ static void present(Screen& scr) {
+     [e setFragmentSamplerState:R.linearClamp atIndex:0];
+     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+     [e endEncoding];
++#if defined(WWHD_IOS) && !defined(WWHD_NO_GAME)
++    if (&scr == &R.tv) {
++        static std::atomic<uint64_t> displayed{0};
++        [drawable addPresentedHandler:^(id<MTLDrawable> frame) {
++            if (frame.presentedTime > 0) displayed.fetch_add(1, std::memory_order_relaxed);
++        }];
++        static uint64_t start = 0, lastFrames = 0, lastSteps = 0;
++        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (now - start >= 5000000000ULL) {
++            const auto frames = displayed.load(std::memory_order_relaxed);
++            const auto steps = interp::executed_steps();
++            const double seconds = (now - start) * 1e-9;
++            if (start && seconds < 6)
++                LOG("[ios-rate] TV %.2f fps, actor updates %.2f/s, mode %d",
++                    (frames-lastFrames)/seconds, (steps-lastSteps)/seconds, interp::mode());
++            start = now;
++            lastFrames = frames;
++            lastSteps = steps;
++        }
++    }
++#endif
+     [command_buffer() presentDrawable:drawable];
+ }
+ 
+diff --git a/runtime/src/gfx/metal_surfaces.mm b/runtime/src/gfx/metal_surfaces.mm
+index 64b837a..ca5e43d 100644
+--- a/runtime/src/gfx/metal_surfaces.mm
++++ b/runtime/src/gfx/metal_surfaces.mm
+@@ -82,13 +82,51 @@ static float target_scale(const Surface* s) {
+     return res_scale();
+ }
+ 
++// Aspect ratio of the TV picture (aspect.cpp): the game's TV-shaped buffers (1280x720 ... and their
++// reductions, not the GamePad's 854x480 family) are created kx times wider (ky taller) on top of the
++// resolution scale. Draws keep their guest viewports, which then cover the wider image, and the
++// game's projections are widened to match (Hor+), so every full-screen pass lines up. The factor
++// travels with the swap command and changes between frames only (render thread).
++static float g_aspect_kx = 1.0f, g_aspect_ky = 1.0f;
++void set_frame_aspect(float a) {
++    const float base = 16.0f / 9.0f;
++    if (!(a > 0.5f && a < 8.0f)) a = base;
++    float kx = a >= base ? a / base : 1.0f, ky = a >= base ? 1.0f : base / a;
++    if (kx != g_aspect_kx || ky != g_aspect_ky) LOG("[gfx] aspect %.4f: TV targets x%.4f wide, x%.4f tall", a, kx, ky);
++    g_aspect_kx = kx;
++    g_aspect_ky = ky;
++}
++static bool tv_shaped(uint32_t width, uint32_t height) {
++    if (width < 32 || height < 18) return false;
++    for (uint32_t w = 854, h = 480; w >= 32; w >>= 1, h >>= 1)
++        if ((width == w || width == w + 1) && height == h) return false;
++    float r = (float)width * 9.0f / ((float)height * 16.0f);
++    return r > 0.97f && r < 1.03f;
++}
++bool target_aspect_factors(uint32_t w, uint32_t h, float& kx, float& ky) {
++    bool on = tv_shaped(w, h) && (g_aspect_kx != 1.0f || g_aspect_ky != 1.0f);
++    kx = on ? g_aspect_kx : 1.0f;
++    ky = on ? g_aspect_ky : 1.0f;
++    return on;
++}
++static void target_aspect(const Surface* s, float& ax, float& ay) {
++    if (s->slices != 1 || s->mips > 1 || s->fmt.compressed) { ax = ay = 1.0f; return; }
++    target_aspect_factors(s->width, s->height, ax, ay);
++}
++
++static void target_size(const Surface* s, float scale, uint32_t& w, uint32_t& h) {
++    float x,y;
++    target_aspect(s,x,y);
++    w = (uint32_t)std::ceil(s->width * scale * x - 0.01f);
++    h = (uint32_t)std::ceil(s->height * scale * y - 0.01f);
++}
++
+ static id<MTLTexture> make_texture(Surface* s, MTLTextureType type, bool forRendering, float scale) {
+     if (forRendering && type != MTLTextureType2DArray) type = MTLTextureType2D;
+     bool is1D = type == MTLTextureType1D || type == MTLTextureType1DArray;
+     uint32_t pw = s->width, ph = s->height;
+-    if (scale != 1.0f && !is1D) {
+-        pw = (uint32_t)std::ceil(s->width * scale - 0.01f);
+-        ph = (uint32_t)std::ceil(s->height * scale - 0.01f);
++    if (forRendering && !is1D) {
++        target_size(s,scale,pw,ph);
+     } else {
+         scale = 1.0f;
+     }
+@@ -117,7 +155,10 @@ static float target_scale(const Surface* s) {
+ // reallocate it at the current one, keeping its contents (filtered)
+ static Surface* rescale(Surface* s) {
+     float want = target_scale(s);
+-    if (s->scale == want || !s->tex) return s;
++    if (!s->tex) return s;
++    uint32_t w,h;
++    target_size(s,want,w,h);
++    if (s->tex.width == w && s->tex.height == h) return s;
+     id<MTLTexture> old = s->tex;
+     float osx = s->sx, osy = s->sy, oscale = s->scale;
+     id<MTLTexture> t = make_texture(s, old.textureType, true, want);
+diff --git a/runtime/src/ios/Info.plist.in b/runtime/src/ios/Info.plist.in
+index 03d672b..9ef30f8 100644
+--- a/runtime/src/ios/Info.plist.in
++++ b/runtime/src/ios/Info.plist.in
+@@ -30,9 +30,9 @@
+ 	<key>UIRequiresFullScreen</key><true/>
+ 	<key>UIStatusBarHidden</key><true/>
+ 	<key>UISupportedInterfaceOrientations</key>
+-	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
++	<array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+ 	<key>UISupportedInterfaceOrientations~ipad</key>
+-	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
++	<array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+ 	<key>UIApplicationSceneManifest</key>
+ 	<dict>
+ 		<key>UIApplicationSupportsMultipleScenes</key><false/>
+diff --git a/runtime/src/ios/duo_layout.h b/runtime/src/ios/duo_layout.h
+new file mode 100644
+index 0000000..b883fc4
+--- /dev/null
++++ b/runtime/src/ios/duo_layout.h
+@@ -0,0 +1,72 @@
++#pragma once
++#include <CoreGraphics/CoreGraphics.h>
++#include <algorithm>
++#include <cmath>
++
++namespace duo {
++enum Mode { Inset, Full, Hidden, TVTop, PadTop, Docked };
++inline bool portrait(int m) { return m == TVTop || m == PadTop; }
++struct Pair { CGRect tv, pad; };
++
++constexpr int Fit = -1;
++inline int nextWidth(int current) { return current == 60 ? 25 : 60; }
++inline int padPercent(long value) {
++    if (value == Fit || value == 60) return int(value);
++    return value >= 25 && value <= 45 && value % 5 == 0 ? int(value) : 35;
++}
++
++constexpr CGFloat padAspect = 854.0 / 480;
++// Preserve the original 16:9 thumb zones even when gameplay fills the background.
++inline CGRect controlArea(CGRect area, bool swapped) {
++    CGFloat h = std::min(area.size.height, area.size.width * 9 / 16);
++    return CGRectMake(area.origin.x, swapped ? CGRectGetMaxY(area)-h : area.origin.y, area.size.width, h);
++}
++
++inline Pair layout(CGRect area, int mode, bool swapped, int percent, CGFloat scale = 1) {
++    auto [w,h] = area.size;
++    if (mode == Docked) {
++        CGFloat th = w * 9 / 16;
++        CGFloat ph = percent == Fit && h > th ? std::min(h-th, th*.45)
++                     : std::min(w / padAspect * (percent == Fit ? 25 : padPercent(percent)) / 100, h*.70);
++        CGFloat pw = ph * padAspect;
++        return {area, CGRectMake(CGRectGetMidX(area)-pw/2, swapped ? area.origin.y : CGRectGetMaxY(area)-ph, pw, ph)};
++    }
++    // Align the shared edge to a physical pixel. During rotation, keep both views valid.
++    CGFloat ph = std::min(std::round(w / padAspect * scale) / scale, h * .70);
++    CGFloat pw = std::min(w, h * .70 * padAspect);
++    CGFloat y = area.origin.y;
++    bool padFirst = mode == PadTop;
++    return {CGRectMake(area.origin.x, padFirst ? y+ph : y, w, h-ph),
++            CGRectMake(CGRectGetMidX(area)-pw/2, padFirst ? y : y+h-ph, pw, ph)};
++}
++
++// Keep the safe-area sizing and control reservations. Only the lower pad
++// extends through the home indicator inset to the physical display edge.
++inline CGRect padFrame(CGRect pad, CGRect bounds, int mode, bool swapped) {
++    if (mode == Docked && !swapped)
++        pad.origin.y = CGRectGetMaxY(bounds) - pad.size.height;
++    return pad;
++}
++
++inline CGRect buttonFrame(CGRect field, Pair largest, bool swapped) {
++    CGRect play = controlArea(field,swapped);
++    CGFloat top = swapped ? CGRectGetMinY(field) : CGRectGetMaxY(play);
++    CGFloat bottom = swapped ? CGRectGetMinY(play) : CGRectGetMaxY(field);
++    CGFloat space = (field.size.width-largest.pad.size.width)/2;
++    if (bottom-top < 44 || space < 76) return CGRectZero;
++    return CGRectMake(CGRectGetMaxX(largest.pad)+(space-76)/2, (top+bottom)/2-22, 76, 44);
++}
++
++inline CGRect picture(CGRect b) {
++    if (CGRectIsEmpty(b)) return CGRectZero;
++    if (std::abs(b.size.width/(b.size.height*padAspect)-1) < .0015) return b;
++    CGFloat w = std::min(b.size.width, b.size.height * padAspect), h = w/padAspect;
++    return CGRectMake(CGRectGetMidX(b)-w/2, CGRectGetMidY(b)-h/2, w,h);
++}
++inline bool map(CGRect b, CGPoint p, CGPoint& uv) {
++    CGRect r = picture(b);
++    if (CGRectIsEmpty(r) || !CGRectContainsPoint(r,p)) return false;
++    uv = {(p.x-r.origin.x)/r.size.width,(p.y-r.origin.y)/r.size.height};
++    return true;
++}
++}
+diff --git a/runtime/src/ios/duo_preview.h b/runtime/src/ios/duo_preview.h
+new file mode 100644
+index 0000000..4a0e7c4
+--- /dev/null
++++ b/runtime/src/ios/duo_preview.h
+@@ -0,0 +1,40 @@
++// Included only by the Simulator stub target.
++@interface WWGrid : UIView
++@property(nonatomic) BOOL pad;
++@property(nonatomic) CGPoint last;
++@end
++@implementation WWGrid
++- (void)drawRect:(CGRect)dirty {
++    CGRect b = self.bounds;
++    [UIColor.blackColor setFill];
++    UIRectFill(b);
++    CGRect r = self.pad ? duo::picture(b) : b;
++    [[UIColor colorWithRed:self.pad ? .05 : .16 green:self.pad ? .43 : .22 blue:self.pad ? .38 : .58 alpha:1] setFill];
++    UIRectFill(r);
++    CGContextRef c = UIGraphicsGetCurrentContext();
++    CGContextTranslateCTM(c,r.origin.x,r.origin.y);
++    CGFloat w = r.size.width, h = r.size.height;
++    [[UIColor colorWithWhite:1 alpha:.23] setStroke];
++    for (int i=1;i<16;i++) {
++        CGContextMoveToPoint(c,w*i/16,0); CGContextAddLineToPoint(c,w*i/16,h);
++        if (i<9) { CGContextMoveToPoint(c,0,h*i/9); CGContextAddLineToPoint(c,w,h*i/9); }
++    }
++    CGContextStrokePath(c);
++    [UIColor.whiteColor setStroke];
++    CGContextStrokeRect(c,CGRectMake(1,1,w-2,h-2));
++    CGContextStrokeEllipseInRect(c,CGRectMake(w/2-h*.32,h*.18,h*.64,h*.64));
++    NSString* label = self.pad ? @"GamePad" : @"TV";
++    NSDictionary* style = @{NSFontAttributeName:[UIFont boldSystemFontOfSize:h*.115],
++                            NSForegroundColorAttributeName:UIColor.whiteColor};
++    auto line = [&](NSString* s, CGFloat y) {
++        [s drawAtPoint:CGPointMake((w-[s sizeWithAttributes:style].width)/2,h*y) withAttributes:style];
++    };
++    line(label,.36);
++    line(@"16:9",.51);
++    if (self.pad && self.last.x >= 0) {
++        [UIColor.yellowColor setFill];
++        CGContextFillEllipseInRect(c, CGRectMake(w*self.last.x-4,h*self.last.y-4,8,8));
++        line([NSString stringWithFormat:@"%.3f, %.3f",self.last.x,self.last.y],.82);
++    }
++}
++@end
+diff --git a/runtime/src/ios/ios_app.mm b/runtime/src/ios/ios_app.mm
+index bf6ce13..3594506 100644
+--- a/runtime/src/ios/ios_app.mm
++++ b/runtime/src/ios/ios_app.mm
+@@ -23,6 +23,16 @@
+ 
+ #include "gx2/gx2.h"
+ #include "ios_shell.h"
++#if defined(WWHD_IOS) && !defined(WWHD_NO_GAME)
++#include "interp.h"
++#include "ios_graphics.h"
++#include "aspect.h"
++#endif
++#include "duo_layout.h"
++#if TARGET_OS_SIMULATOR && defined(WWHD_NO_GAME)
++#define DUO_PREVIEW 1
++#include "duo_preview.h"
++#endif
+ #include "metal.h"
+ #include "platform.h"
+ #include "runtime.h"
+@@ -32,7 +42,8 @@
+ namespace {
+ gfx::Screen* g_tv_screen = nullptr;
+ gfx::Screen* g_drc_screen = nullptr;
+-std::atomic<int> g_drc_mode{0};  // 0 inset, 1 full screen, 2 hidden
++std::atomic<int> g_drc_mode{0};  // Preserve the GamePad layout during Pro sessions.
++int active_layout() { return input::pro_controller() ? int(duo::Hidden) : g_drc_mode.load(); }
+ std::string g_missing_game;      // why the game can't start (shown instead of it)
+ 
+ bool file_exists(const std::string& p) {
+@@ -83,7 +94,9 @@ - (void)layoutSubviews {
+     CAMetalLayer* l = (CAMetalLayer*)self.layer;
+     CGFloat s = self.contentScaleFactor;
+     CGSize sz = self.bounds.size;
+-    if (sz.width > 0 && sz.height > 0) l.drawableSize = CGSizeMake(sz.width * s, sz.height * s);
++    CGSize pixels = CGSizeMake(round(sz.width*s), round(sz.height*s));
++    if (pixels.width > 0 && pixels.height > 0 && !CGSizeEqualToSize(l.drawableSize,pixels))
++        l.drawableSize = pixels;
+ }
+ @end
+ 
+@@ -99,14 +112,20 @@ - (instancetype)initWithFrame:(CGRect)f {
+     }
+     return self;
+ }
++- (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent*)event {
++    return CGRectContainsPoint(duo::picture(self.bounds),p);
++}
+ - (void)touch:(UITouch*)t down:(bool)down {
+-    CGPoint p = [t locationInView:self];
+-    CGSize sz = self.bounds.size;
+-    // the image is letterboxed to 16:9 inside the view (present() in metal_main.mm)
+-    float a = 854.0f / 480.0f, w = sz.width, h = sz.height, x0 = 0, y0 = 0;
+-    if (w / h > a) { x0 = (w - h * a) / 2; w = h * a; } else { y0 = (h - w / a) / 2; h = w / a; }
+-    float x = (p.x - x0) / w, y = (p.y - y0) / h;
+-    input::set_touch(down, std::clamp(x, 0.0f, 1.0f), std::clamp(y, 0.0f, 1.0f));
++    CGPoint uv = {};
++    bool inside = duo::map(self.bounds,[t locationInView:self],uv);
++    input::set_touch(down && inside, uv.x, uv.y);
++#if DUO_PREVIEW
++    WWGrid* grid = (WWGrid*)self.subviews.firstObject;
++    if (inside && [grid isKindOfClass:WWGrid.class]) {
++        grid.last = uv;
++        [grid setNeedsDisplay];
++    }
++#endif
+ }
+ - (void)touchesBegan:(NSSet<UITouch*>*)ts withEvent:(UIEvent*)e { [self touch:ts.anyObject down:true]; }
+ - (void)touchesMoved:(NSSet<UITouch*>*)ts withEvent:(UIEvent*)e { [self touch:ts.anyObject down:true]; }
+@@ -119,6 +138,7 @@ @interface WWViewController : UIViewController
+ @property(nonatomic, strong) WWMetalView* tv;
+ @property(nonatomic, strong) WWDrcView* drc;
+ @property(nonatomic, strong) UIView* controls;
++@property(nonatomic, strong) UIButton* sizeButton;
+ @end
+ 
+ @implementation WWViewController
+@@ -148,44 +168,149 @@ - (void)loadView {
+     self.controls = ios::make_touch_controls(root.bounds);
+     [root addSubview:self.controls];
+ 
+-    // GamePad layout of the last run
+-    g_drc_mode = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"drcMode"] % 3;
++    UIButton* button = [UIButton buttonWithType:UIButtonTypeSystem];
++    button.hidden = YES;
++    button.alpha = .10;
++    button.layer.cornerRadius = 22;
++    button.layer.borderWidth = 1;
++    button.layer.borderColor = UIColor.whiteColor.CGColor;
++    button.tintColor = UIColor.whiteColor;
++    button.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightSemibold];
++    [button addTarget:self action:@selector(togglePadSize) forControlEvents:UIControlEventTouchUpInside];
++    [root addSubview:button];
++    self.sizeButton = button;
++
++#if DUO_PREVIEW
++    for (UIView* v in @[self.tv,self.drc]) {
++        WWGrid* grid = [[WWGrid alloc] initWithFrame:v.bounds];
++        grid.pad = v == self.drc;
++        grid.last = CGPointMake(-1,-1);
++        grid.userInteractionEnabled = NO;
++        grid.contentMode = UIViewContentModeRedraw;
++        grid.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
++        [v addSubview:grid];
++    }
++#endif
++}
++
++- (instancetype)init {
++    if ((self = [super init])) {
++        NSInteger m = [NSUserDefaults.standardUserDefaults integerForKey:@"drcMode"];
++        g_drc_mode = m >= 0 && m <= duo::Docked ? (int)m : 0;
++    }
++    return self;
++}
++
++- (void)requestOrientation {
++    [self setNeedsUpdateOfSupportedInterfaceOrientations];
++    UIWindowSceneGeometryPreferencesIOS* pref = [[UIWindowSceneGeometryPreferencesIOS alloc]
++        initWithInterfaceOrientations:self.supportedInterfaceOrientations];
++    [self.view.window.windowScene requestGeometryUpdateWithPreferences:pref errorHandler:^(NSError* err) {
++        NSLog(@"WWHD orientation: %@",err);
++    }];
+ }
+ 
+ - (void)setDrcMode:(int)m {
+-    g_drc_mode = m % 3;
+-    [NSUserDefaults.standardUserDefaults setInteger:m % 3 forKey:@"drcMode"];
+-    [UIView animateWithDuration:0.15 animations:^{ [self layoutGame]; }];
++    if (m < 0 || m > duo::Docked) return;
++    g_drc_mode = m;
++    NSUserDefaults* prefs = NSUserDefaults.standardUserDefaults;
++    [prefs setInteger:m forKey:@"drcMode"];
++    if (m >= duo::TVTop) [prefs setInteger:m forKey:@"lastDual"];
++    [self layoutGame];
++    // Let the action sheet finish dismissal before negotiating geometry.
++    dispatch_async(dispatch_get_main_queue(), ^{ [self requestOrientation]; });
++}
++
++- (void)viewSafeAreaInsetsDidChange {
++    [super viewSafeAreaInsetsDidChange];
++    [self.view setNeedsLayout];
++}
++
++- (void)togglePadSize {
++    if (active_layout() != duo::Docked) return;
++    NSUserDefaults* prefs = NSUserDefaults.standardUserDefaults;
++    int current = duo::padPercent([prefs integerForKey:@"landscapePadPercent"]);
++    [prefs setInteger:duo::nextWidth(current) forKey:@"landscapePadPercent"];
++    [self layoutGame];
+ }
+ 
+ - (void)layoutGame {
+     if (!self.tv) return;
+     CGRect b = self.view.bounds;
+     UIEdgeInsets safe = self.view.safeAreaInsets;
+-    self.tv.frame = b;
+-    self.controls.frame = b;
+-    // test aid: WWHD_IOS_PREVIEW_ASPECT=2.22 lays the controls out in a box of that width:height
+-    // ratio (a 20:9 phone in a squarer Simulator)
+-    if (const char* pa = getenv("WWHD_IOS_PREVIEW_ASPECT"); pa && atof(pa) > 0) {
+-        CGFloat h = std::min(b.size.height, b.size.width / atof(pa));
+-        self.controls.frame = CGRectMake(0, std::round((b.size.height - h) / 2), b.size.width, h);
+-        self.controls.layer.borderColor = UIColor.darkGrayColor.CGColor;
+-        self.controls.layer.borderWidth = 1;
++    CGRect area = UIEdgeInsetsInsetRect(b,safe);
++    if (CGRectIsEmpty(area)) return;
++#if DUO_PREVIEW
++    if (const char* pa = getenv("WWHD_IOS_PREVIEW_ASPECT"); pa && atof(pa)>0) {
++        CGFloat w = MIN(area.size.width,area.size.height*atof(pa)), h = w/atof(pa);
++        area = CGRectMake(CGRectGetMidX(area)-w/2,CGRectGetMidY(area)-h/2,w,h);
++        b = area;
++        safe.top = area.origin.y;
+     }
+-    int m = g_drc_mode.load();
+-    CGRect drc = CGRectZero;
++#endif
++    int m = active_layout();
++    CGRect tv = b, drc = CGRectZero, reserved = CGRectZero;
++    self.sizeButton.hidden = m != duo::Docked;
++    if (m != duo::Docked) self.controls.frame = m >= duo::TVTop ? area : b;
++    [self.controls setNeedsLayout];
+     if (m == 0) {
+         // top centre, a quarter of the width: clear of the shoulder buttons in the corners
+         CGFloat w = std::round(b.size.width * 0.26), h = std::round(w * 480.0 / 854.0);
+-        drc = CGRectMake(std::round((b.size.width - w) / 2), std::max<CGFloat>(safe.top, 4), w, h);
++        drc = CGRectMake(std::round(CGRectGetMidX(b) - w/2), std::max<CGFloat>(safe.top, 4), w, h);
+     } else if (m == 1) {
+         drc = b;
++    } else if (m >= duo::TVTop) {
++        // In landscape the TV runs under side cutouts. Controls stay safe.
++        CGRect field = area;
++        if (m == duo::Docked) {
++            field.origin.x = b.origin.x;
++            field.size.width = b.size.width;
++        }
++        NSUserDefaults* prefs = NSUserDefaults.standardUserDefaults;
++        bool swapped = [prefs boolForKey:@"diagonalSwap"];
++        int width = duo::padPercent([prefs integerForKey:@"landscapePadPercent"]);
++        auto pair = duo::layout(duo::portrait(m) ? b : field, m, swapped, width, self.tv.contentScaleFactor);
++        if (m == duo::Docked) {
++            auto largest = duo::layout(field, m, swapped, 60);
++            // The TV is the same play area used by Fit. Only adjust controls
++            // that would obstruct the pad, using one shared layout through 45%.
++            CGRect play = CGRectIntersection(area, duo::controlArea(field,swapped));
++            // Retain some side margin for cutouts while keeping both thumb zones usable.
++            CGFloat inset = MIN(b.size.width*.025, MAX(play.origin.x-b.origin.x, CGRectGetMaxX(b)-CGRectGetMaxX(play)));
++            play.origin.x = b.origin.x+inset;
++            play.size.width = b.size.width-2*inset;
++            self.controls.frame = play;
++            auto obstacle = duo::layout(field, m, swapped, width == 60 ? 60 : 45);
++            reserved = [self.controls convertRect:obstacle.pad fromView:self.view];
++            self.sizeButton.frame = duo::buttonFrame(field, largest, swapped);
++            self.sizeButton.hidden = CGRectIsEmpty(self.sizeButton.frame);
++            int next = duo::nextWidth(width);
++            NSString* icon = next == 60 ? @"arrow.up.left.and.arrow.down.right" : @"arrow.down.right.and.arrow.up.left";
++            [self.sizeButton setImage:[UIImage systemImageNamed:icon] forState:UIControlStateNormal];
++            [self.sizeButton setTitle:[NSString stringWithFormat:@" %d%%", next] forState:UIControlStateNormal];
++            self.sizeButton.accessibilityLabel = [NSString stringWithFormat:@"Resize GamePad to %d percent", next];
++        }
++        tv = m == duo::Docked ? b : pair.tv;
++        drc = duo::padFrame(pair.pad, b, m, swapped);
++    }
++#ifndef WWHD_NO_GAME
++    // Derive the camera from the TV panel, including when it is below the pad.
++    // Ignore transitional dimensions while UIKit is changing orientation.
++    if (tv.size.width > 0 && tv.size.height > 0 &&
++        (duo::portrait(m) == (b.size.height > b.size.width))) {
++        aspect::set_window_aspect(tv.size.width / tv.size.height);
++        if (aspect::mode() != aspect::kWindow) aspect::set_mode(aspect::kWindow);
+     }
++#endif
++    self.tv.frame = tv;
++    if ((m == 2 && !self.drc.hidden) || (m != 2 && !CGRectEqualToRect(self.drc.frame,drc))) input::set_touch(false,0,0);
+     self.drc.hidden = m == 2;
+     if (m != 2) self.drc.frame = drc;
+-    if (g_drc_screen) g_drc_screen->visible = m != 2;
+-    ios::set_touch_controls_drc_rect(self.controls, m == 2 ? CGRectZero : drc, m == 1);
+-    [self.view bringSubviewToFront:self.controls];
++    if (g_drc_screen) g_drc_screen->visible = m != 2 &&
++        self.view.window.windowScene.activationState != UISceneActivationStateBackground;
++    drc = [self.controls convertRect:duo::picture(drc) fromView:self.view];
++    if (m == duo::Hidden) drc = CGRectZero;
++    ios::set_touch_controls_drc_rect(self.controls, drc, m == duo::Docked ? reserved : drc, m == duo::Full);
+     ios::install_perf_overlay(self.view, self.controls);
+ }
+ 
+@@ -196,7 +321,7 @@ - (void)viewDidLayoutSubviews {
+ - (BOOL)prefersStatusBarHidden { return YES; }
+ - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+ - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
+-- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
++- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return duo::portrait(active_layout()) ? UIInterfaceOrientationMaskPortrait : UIInterfaceOrientationMaskLandscape; }
+ // a controller's Home/Options buttons belong to the game
+ - (BOOL)prefersPointerLocked { return YES; }
+ @end
+@@ -236,19 +361,67 @@ - (void)scene:(UIScene*)scene willConnectToSession:(UISceneSession*)session opti
+     if (!g_vc) g_vc = [WWViewController new];
+     self.window.rootViewController = g_vc;
+     [self.window makeKeyAndVisible];
+-    if (g_missing_game.empty() && !started && !getenv("WWHD_IOS_UI_PREVIEW")) {
++#if DUO_PREVIEW
++    if (getenv("WWHD_IOS_UI_PREVIEW")) {
++        // Test commands are scoped to the stub app's own Documents directory.
++        if (getenv("DUO_AUTOMATE")) {
++            [NSTimer scheduledTimerWithTimeInterval:.15 repeats:YES block:^(NSTimer*) {
++                FILE* file = fopen("layout-test","r");
++                if (!file) return;
++                int mode, swapped, controller;
++                double aspect;
++                int action = 0;
++                bool valid = fscanf(file,"%d %d %d %lf %d",&mode,&swapped,&controller,&aspect,&action)>=4;
++                fclose(file);
++                if (!valid) return;
++                unlink("layout-test");
++                setenv("WWHD_IOS_PREVIEW_ASPECT",std::to_string(aspect).c_str(),1);
++                [NSUserDefaults.standardUserDefaults setBool:swapped forKey:@"diagonalSwap"];
++                ios::set_touch_controls_hidden(controller);
++                [g_vc setDrcMode:mode];
++                if (action == 1 && !g_vc.sizeButton.hidden) {
++                    CGRect r = g_vc.sizeButton.frame;
++                    UIView* target = [g_vc.view hitTest:CGPointMake(CGRectGetMidX(r),CGRectGetMidY(r)) withEvent:nil];
++                    if (target == g_vc.sizeButton) [g_vc.sizeButton sendActionsForControlEvents:UIControlEventTouchUpInside];
++                } else if (action == 2) {
++                    ios::toggle_landscape_pad();
++                }
++                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1450*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
++                    CGRect pad = g_vc.drc.frame;
++                    CGPoint center = CGPointMake(CGRectGetMidX(pad),CGRectGetMidY(pad));
++                    UIView* hit = [g_vc.view hitTest:center withEvent:nil];
++                    fprintf(stderr,"test %d swap=%d controller=%d area=%s tv=%s pad=%s hit=%s\n",
++                            mode,swapped,controller,NSStringFromCGRect(g_vc.controls.frame).UTF8String,
++                            NSStringFromCGRect(g_vc.tv.frame).UTF8String,NSStringFromCGRect(pad).UTF8String,
++                            hit==g_vc.drc ? "pad":(hit ? NSStringFromClass(hit.class).UTF8String : "nil"));
++                });
++            }];
++        }
++        if (auto mode = getenv("DUO_MODE")) [g_vc setDrcMode:atoi(mode)];
++        if (getenv("DUO_CONTROLLER")) ios::set_touch_controls_hidden(true);
++        return;
++    }
++#endif
++    if (g_missing_game.empty() && !started) {
+         started = true;
+         std::thread([] {
+             platform::set_thread_name("boot");
+             boot_runtime();
+             ios::set_game_live();
+             gfx::init();  // calls ios_create_layers
++#ifndef WWHD_NO_GAME
++            // The first camera and the first Metal targets must agree before
++            // submission. Later changes still travel with the swap command.
++            gfx::latch_res_scale();
++            gfx::set_frame_aspect(aspect::initial_frame_aspect());
++#endif
+             start_game_thread();
+         }).detach();
+     }
+ }
+ - (void)sceneWillResignActive:(UIScene*)scene {
+     platform::set_game_paused(true);
++    input::set_touch(false,0,0);
+     input::release_keys();
+ }
+ - (void)sceneDidEnterBackground:(UIScene*)scene {
+@@ -258,9 +431,9 @@ - (void)sceneDidEnterBackground:(UIScene*)scene {
+ }
+ - (void)sceneWillEnterForeground:(UIScene*)scene {
+     if (g_tv_screen) g_tv_screen->visible = true;
+-    if (g_drc_screen) g_drc_screen->visible = g_drc_mode.load() != 2;
++    if (g_drc_screen) g_drc_screen->visible = active_layout() != 2;
+ }
+-- (void)sceneDidBecomeActive:(UIScene*)scene { platform::set_game_paused(false); }
++- (void)sceneDidBecomeActive:(UIScene*)scene { [g_vc requestOrientation]; [g_vc.view setNeedsLayout]; platform::set_game_paused(false); }
+ @end
+ 
+ // ---------------------------------------------------------------- renderer hooks (metal_main.mm)
+@@ -276,18 +449,18 @@ void ios_create_layers(Screen& tv, Screen& drc) {
+         drc.layer.device = R.device;
+         [vc.view setNeedsLayout];
+         [vc.view layoutIfNeeded];
+-        drc.visible = g_drc_mode.load() != 2;
++        drc.visible = active_layout() != 2;
+     };
+     if (NSThread.isMainThread) make();
+     else dispatch_sync(dispatch_get_main_queue(), make);
+ }
+ void ios_run_main_loop() {}  // UIApplicationMain runs the main thread
+-bool ios_drc_shown() { return g_drc_mode.load() != 2; }
++bool ios_drc_shown() { return active_layout() != 2; }
+ void ios_show_drc(bool on) {
++    if (input::pro_controller()) return;
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        int m = on ? (g_drc_mode.load() == 2 ? 0 : g_drc_mode.load()) : 2;
+-        g_drc_mode = m;
+-        [g_vc layoutGame];
++        int m = on ? (active_layout() == 2 ? 0 : active_layout()) : 2;
++        [g_vc setDrcMode:m];
+     });
+ }
+ }  // namespace gfx
+@@ -296,7 +469,7 @@ void ios_show_drc(bool on) {
+ UIViewController* root_view_controller() {
+     return g_vc;
+ }
+-int drc_mode() { return g_drc_mode.load(); }
++int drc_mode() { return active_layout(); }
+ bool metal_hud() { return [NSUserDefaults.standardUserDefaults boolForKey:@"metalHud"]; }
+ // on the TV picture's layer (iOS 16+: CAMetalLayer.developerHUDProperties)
+ static void apply_metal_hud() {
+@@ -312,6 +485,19 @@ void set_metal_hud(bool on) {
+     LOG("[ios] Metal HUD %s", on ? "on" : "off");
+ }
+ 
++void toggle_landscape_pad() {
++    if (g_vc.presentedViewController ||
++        g_vc.view.window.windowScene.activationState != UISceneActivationStateForegroundActive) return;
++    [g_vc togglePadSize];
++}
++
++void controller_changed() {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        input::set_touch(false,0,0);
++        [g_vc layoutGame];
++        [g_vc requestOrientation];
++    });
++}
+ void set_drc_mode(int m) { [g_vc setDrcMode:m]; }
+ }  // namespace ios
+ 
+@@ -333,6 +519,16 @@ int main(int argc, char** argv) {
+         if ([NSUserDefaults.standardUserDefaults boolForKey:@"metalHud"]) setenv("MTL_HUD_ENABLED", "1", 1);
+         load_env_file(bundle + "/env.txt");
+         load_env_file(d + "/env.txt");
++#ifndef WWHD_NO_GAME
++        NSUserDefaults* settings = NSUserDefaults.standardUserDefaults;
++        [settings registerDefaults:@{@"interpolate60": @YES}];
++        // Let the game select and initialize the controller before file select.
++        setenv("WWHD_CONTROLLER_SELECT", "1", 1);
++        ios::initializeGraphics();
++        interp::set_fps(60);
++        interp::set_paced_interpolation_at(60, true);
++        interp::set_mode([settings boolForKey:@"interpolate60"] ? 1 : 0);
++#endif
+ 
+         // the game: Documents/game first (replaceable without reinstalling), then the copy in the app
+         if (file_exists(d + "/game/code/cking.rpx")) config::game_dir = d + "/game";
+@@ -344,9 +540,10 @@ int main(int argc, char** argv) {
+                 "folder as \"game\" (Files app: On My iPhone > Wind Waker HD, or Finder on a Mac), "
+                 "then open the app again.\n\nThe game code in this app was built from one game "
+                 "version: the files must come from the same disc.";
+-        // WWHD_IOS_UI_PREVIEW=1 (env.txt): the controls and GamePad inset over a black screen, no game
++#if DUO_PREVIEW
+         static bool preview = getenv("WWHD_IOS_UI_PREVIEW") != nullptr;
+         if (preview) g_missing_game.clear();
++#endif
+         config::save_dir = d + "/save";
+         mkdir(config::save_dir.c_str(), 0755);
+         mkdir("captures", 0755);
+diff --git a/runtime/src/ios/ios_input.mm b/runtime/src/ios/ios_input.mm
+index 177b7ce..c3ba74d 100644
+--- a/runtime/src/ios/ios_input.mm
++++ b/runtime/src/ios/ios_input.mm
+@@ -75,6 +75,13 @@ static void update_controller_ui() {
+     static const bool always_touch = getenv("WWHD_TOUCH_ALWAYS") != nullptr;
+     ios::set_touch_controls_hidden(any && !always_touch);
+     for (GCController* c in [GCController controllers]) {
++        // Only the mechanical click, independent of touch tracking and the PS button.
++        if ([c.extendedGamepad isKindOfClass:GCDualSenseGamepad.class]) {
++            GCDualSenseGamepad* pad = (GCDualSenseGamepad*)c.extendedGamepad;
++            pad.touchpadButton.pressedChangedHandler = ^(GCControllerButtonInput*, float, BOOL pressed) {
++                if (pressed) dispatch_async(dispatch_get_main_queue(), ^{ ios::toggle_landscape_pad(); });
++            };
++        }
+         // the Home / PS button belongs to the game (input_map's kPadHome), not the system
+         if (@available(iOS 14.0, *)) {
+             if (c.extendedGamepad.buttonHome) c.extendedGamepad.buttonHome.preferredSystemGestureState = GCSystemGestureStateDisabled;
+@@ -111,7 +118,7 @@ void init() {
+ 
+ static std::atomic<bool> g_pro{getenv("WWHD_PRO_CONTROLLER") != nullptr};
+ bool pro_controller() { return g_pro.load(std::memory_order_relaxed); }
+-void set_pro_controller(bool on) { g_pro = on; LOG("[input] controllers act as %s", on ? "Pro Controller" : "GamePad"); }
++void set_pro_controller(bool on) { g_pro = on; ios::controller_changed(); LOG("[input] controllers act as %s", on ? "Pro Controller" : "GamePad"); }
+ 
+ PadState read(bool) {
+     ios::TouchPad t = ios::touch_pad();
+diff --git a/runtime/src/ios/ios_shell.h b/runtime/src/ios/ios_shell.h
+index 2d0fc8c..8343094 100644
+--- a/runtime/src/ios/ios_shell.h
++++ b/runtime/src/ios/ios_shell.h
+@@ -7,12 +7,13 @@
+ #include "input.h"
+ 
+ namespace ios {
++void controller_changed();
+ 
+ // touch controls (ios_touch.mm): an overlay view over the whole screen
+ UIView* make_touch_controls(CGRect frame);
+ // where the GamePad picture is (its touches go to it, not to the sticks); full: it covers the screen,
+ // only the buttons stay active
+-void set_touch_controls_drc_rect(UIView* controls, CGRect drc, bool full);
++void set_touch_controls_drc_rect(UIView* controls, CGRect drc, CGRect reserved, bool full);
+ // the GamePad state the touch controls hold (any thread)
+ struct TouchPad {
+     uint32_t buttons = 0;
+@@ -29,6 +30,7 @@ UIViewController* root_view_controller();  // ios_app.mm
+ // the GamePad picture: 0 inset, 1 full screen, 2 hidden (main thread; remembered)
+ int drc_mode();
+ void set_drc_mode(int m);
++void toggle_landscape_pad(); // main thread, from a DualSense click
+ // Apple's Metal performance HUD (frame rate, GPU time, memory) over the game picture; remembered
+ bool metal_hud();
+ void set_metal_hud(bool on);
+diff --git a/runtime/src/ios/ios_touch.mm b/runtime/src/ios/ios_touch.mm
+index 268ed45..ceb4ed5 100644
+--- a/runtime/src/ios/ios_touch.mm
++++ b/runtime/src/ios/ios_touch.mm
+@@ -23,6 +23,11 @@
+ 
+ #include "android/touch_hud.h"
+ #include "ios_shell.h"
++#if defined(WWHD_IOS) && !defined(WWHD_NO_GAME)
++#include "interp.h"
++#include "ios_graphics.h"
++#endif
++#include "duo_layout.h"
+ #include "mods/mods.h"
+ #include "platform.h"
+ 
+@@ -98,7 +103,7 @@ bool hit(CGPoint p, CGFloat slack) const {
+ }  // namespace
+ 
+ @interface WWTouchControls : UIView
+-- (void)setDrcRect:(CGRect)r full:(bool)full;
++- (void)setDrcRect:(CGRect)r reserved:(CGRect)reserved full:(bool)full;
+ - (void)setControlsVisible:(bool)visible;
+ @end
+ 
+@@ -108,7 +113,8 @@ @implementation WWTouchControls {
+     NSMapTable<UITouch*, NSNumber*>* _pointers;  // touch -> control index
+     UIImpactFeedbackGenerator* _haptic;
+ 
+-    CGRect _drc;
++    CGRect _drc;          // Live GamePad hit target.
++    CGRect _reservedPad;  // Stable exclusion zone for the default controls.
+     bool _drcMenu;  // the GamePad picture fills the screen: only A, B and pause stay
+     bool _controlsVisible;
+     float _scale, _opacity, _camSens;
+@@ -505,6 +511,20 @@ - (void)layoutControls {
+     CGSize s = self.bounds.size;
+     if (s.width <= 0 || s.height <= 0) return;
+     _baseUnit = std::min(s.width, s.height) / 7;
++    // A landscape button cluster needs space for both sticks and the action keys.
++    CGFloat top = 0, bottom = s.height;
++    bool docked = ios::drc_mode() == duo::Docked;
++    if (docked) _baseUnit = MIN(_baseUnit,s.width/12);
++    if (duo::portrait(ios::drc_mode()) && !CGRectIsEmpty(_reservedPad)) {
++        // Keep the defaults on the TV side when there is no room in the margins.
++        CGFloat above = CGRectGetMinY(_reservedPad), below = s.height-CGRectGetMaxY(_reservedPad);
++        _baseUnit = MIN(_baseUnit,s.width/12);
++        if (above < 3.9*_baseUnit*_scale || below < 4.9*_baseUnit*_scale) {
++            if (above >= below) bottom = above;
++            else top = CGRectGetMaxY(_reservedPad);
++            _baseUnit = MIN(_baseUnit,(bottom-top)/7);
++        }
++    }
+     _unit = _baseUnit * _scale;
+     CGFloat left = 0, w = s.width;
+     for (auto& c : _ctls) {
+@@ -514,8 +534,54 @@ - (void)layoutControls {
+             c.r = c.fd * _baseUnit / 2;
+         } else {
+             c.cx = left + c.ax * w + c.ox * _unit;
+-            c.cy = c.ay * s.height + c.oy * _unit;
++            c.cy = top + c.ay * (bottom-top) + c.oy * _unit;
+             c.r = c.d * _unit / 2;
++            if (docked) {
++                // Retain Fit's full-size sticks and action cluster at thumb level.
++                CGFloat l = CGRectGetMinX(_reservedPad), right = CGRectGetMaxX(_reservedPad);
++                CGFloat gap = .06 * _unit;
++                bool padBelow = CGRectGetMidY(_reservedPad) > bottom/2;
++                bool large = _reservedPad.size.width > .52*w;
++                if (padBelow) {
++                    CGFloat edge = CGRectGetMinY(_reservedPad)-gap;
++                    if (c.kind == K_STICK) c.cx = MIN(c.cx,l-c.r-gap);
++                    if (c.id == "b") {
++                        c.cx = MAX(c.cx,right+c.r+gap);
++                        if (large) c.cy = bottom-.70*_unit;
++                    }
++                    if (large && c.id == "a") c.cy = bottom-2.2*_unit;
++                    if (c.kind == K_CAMSTICK) {
++                        c.cx = w*.355;
++                        c.cy = MIN(c.cy,edge-c.r);
++                    }
++                    // Wrap combat shortcuts around the item keys, leaving the centre clear.
++                    if (c.kind == K_MACRO) {
++                        if (c.id=="jump")     { c.cx=w-2.0*_unit; c.cy=2.1*_unit; }
++                        if (c.id=="vertical") { c.cx=w-3.3*_unit; c.cy=(large?2.1:2.5)*_unit; }
++                        if (c.id=="spin")     { c.cx=w-4.5*_unit; c.cy=(large?2.45:3.35)*_unit; }
++                        if (c.id=="dodge")    { c.cx=w-4.9*_unit; c.cy=edge-c.r; }
++                        c.cy = MIN(c.cy,edge-c.r);
++                    }
++                    if (c.kind == K_MENU || c.kind == K_EDIT || c.id=="pause") c.cy = .54*_unit;
++                    if (c.kind == K_BUTTON && c.id!="b" && c.cx+c.r>l && c.cx-c.r<right)
++                        c.cy = MIN(c.cy,edge-c.r);
++                } else {
++                    // Translate the D-pad as a group to preserve its diamond.
++                    if (c.id.compare(0,5,"dpad_")==0)
++                        c.cx -= MAX(0.,2.775*_unit+gap-l);
++                    if (large && c.id=="r") c.cy = MAX(c.cy,CGRectGetMaxY(_reservedPad)+1.62*_unit);
++                    if (c.cy-c.r < CGRectGetMaxY(_reservedPad) && c.ax == 1 && c.ay == 0)
++                        c.cx = MAX(c.cx,right+c.r+gap);
++                    if (large && c.id=="fp") {
++                        c.cx = w-1.35*_unit;
++                        c.cy = 2.10*_unit;
++                    }
++                    if (large && c.id=="jump") {
++                        c.cx = w-3.60*_unit;
++                        c.cy = CGRectGetMaxY(_reservedPad)+c.r+gap;
++                    }
++                }
++            }
+         }
+         c.cx = std::max(c.r * 0.5, std::min(s.width - c.r * 0.5, c.cx));
+         c.cy = std::max(c.r * 0.5, std::min(s.height - c.r * 0.5, c.cy));
+@@ -562,6 +628,7 @@ - (int)controlAt:(CGPoint)p {
+         for (int i = 0; i < (int)_ctls.size(); i++) {
+             auto& c = _ctls[i];
+             if (![self shown:c] || (c.kind == K_STICK && !_editMode)) continue;
++            if (slack > 1 && CGRectContainsPoint(_drc,p)) continue;
+             if (c.hit(p, slack)) return i;
+         }
+     return -1;
+@@ -602,7 +669,12 @@ - (void)releaseAll {
+     [self publish];
+ }
+ 
+-- (void)setDrcRect:(CGRect)r full:(bool)full {
++- (void)setDrcRect:(CGRect)r reserved:(CGRect)reserved full:(bool)full {
++    if (!CGRectEqualToRect(_reservedPad,reserved)) {
++        _reservedPad = reserved;
++        [self releaseAll];
++        [self setNeedsLayout];
++    }
+     _drc = r;
+     if (full != _drcMenu) {
+         _drcMenu = full;
+@@ -635,7 +707,6 @@ - (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
+     int m = [self controlAt:p];
+     _menuShown = shownBefore;
+     if (m >= 0 && (_ctls[m].kind == K_MENU || _ctls[m].kind == K_EDIT)) return self;
+-    if ([self cutscene] && _controlsVisible) return self;
+     if (!CGRectIsEmpty(_drc) && CGRectContainsPoint(_drc, p)) {
+         [self touched];
+         return nil;
+@@ -822,6 +893,52 @@ static NSInteger nearest(const std::vector<float>& v, float x) {
+     return best;
+ }
+ 
++#ifndef WWHD_NO_GAME
++- (void)showGraphics {
++    NSInteger percent = ios::graphicsPercent();
++    BOOL aniso = [prefs() boolForKey:@"graphics.aniso16"];
++    BOOL fxaa = [prefs() boolForKey:@"graphics.fxaa"];
++    UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"Graphics"
++        message:@"Higher resolutions increase GPU load. Changes apply when you resume."
++        preferredStyle:UIAlertControllerStyleActionSheet];
++    auto add = [&](NSString* title, void (^handler)(void)) {
++        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
++            handler:^(UIAlertAction*) { handler(); }]];
++    };
++    add([NSString stringWithFormat:@"Resolution: %ld%%", (long)percent], ^{
++        UIAlertController* choices = [UIAlertController alertControllerWithTitle:@"Internal resolution"
++            message:nil preferredStyle:UIAlertControllerStyleActionSheet];
++        for (NSNumber* value in ios::graphicsScales()) {
++            NSInteger scale = value.integerValue;
++            NSString* label = [NSString stringWithFormat:@"%@%ld%%", scale == percent ? @"✓ " : @"", (long)scale];
++            [choices addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault
++                handler:^(UIAlertAction*) {
++                    [prefs() setInteger:scale forKey:@"graphics.scalePercent"];
++                    gfx::set_res_scale(scale/100.f);
++                    [self showGraphics];
++                }]];
++        }
++        [choices addAction:[UIAlertAction actionWithTitle:@"Back" style:UIAlertActionStyleCancel
++            handler:^(UIAlertAction*) { [self showGraphics]; }]];
++        [self present:choices];
++    });
++    add([NSString stringWithFormat:@"Anisotropic filtering: %@", aniso ? @"16×" : @"Off"], ^{
++        [prefs() setBool:!aniso forKey:@"graphics.aniso16"];
++        gfx::set_aniso(!aniso);
++        [self showGraphics];
++    });
++    add([NSString stringWithFormat:@"FXAA: %@", fxaa ? @"On" : @"Off"], ^{
++        [prefs() setBool:!fxaa forKey:@"graphics.fxaa"];
++        gfx::set_fxaa(!fxaa);
++        [self showGraphics];
++    });
++    add(@"Back", ^{ [self showMenu]; });
++    [sheet addAction:[UIAlertAction actionWithTitle:@"Resume" style:UIAlertActionStyleCancel
++        handler:^(UIAlertAction*) { platform::set_game_paused(false); [self touched]; }]];
++    [self present:sheet];
++}
++#endif
++
+ - (void)showMenu {
+     [self releaseAll];
+     platform::set_game_paused(true);
+@@ -830,12 +947,63 @@ - (void)showMenu {
+     auto add = [&](NSString* t, void (^h)(void)) {
+         [a addAction:[UIAlertAction actionWithTitle:t style:UIAlertActionStyleDefault handler:^(UIAlertAction*) { h(); }]];
+     };
+-    NSArray* drcNames = @[ @"Inset", @"Full screen", @"Hidden" ];
++    if (input::pro_controller()) {
++        add(@"Wii U Pro Controller · Full screen", ^{
++            UIAlertController* help = [UIAlertController alertControllerWithTitle:@"Wii U Pro Controller"
++                message:@"Choose Wii U GamePad at the title screen to restore your dual-screen layout."
++                preferredStyle:UIAlertControllerStyleAlert];
++            [help addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault
++                handler:^(UIAlertAction*) { [self showMenu]; }]];
++            [ios::root_view_controller() presentViewController:help animated:YES completion:nil];
++        });
++    } else {
++    NSArray* drcNames = @[ @"Inset", @"Full screen", @"Hidden", @"Portrait: TV top / Pad bottom",
++                           @"Portrait: Pad top / TV bottom", @"Landscape: Large TV + GamePad" ];
+     add([NSString stringWithFormat:@"GamePad screen: %@", drcNames[ios::drc_mode()]], ^{
+-        [self choose:@"GamePad screen" options:drcNames current:ios::drc_mode() apply:^(NSInteger i) {
+-            ios::set_drc_mode((int)i);
+-        }];
++        UIAlertController* sheet = [UIAlertController alertControllerWithTitle:@"GamePad screen" message:nil
++                                                               preferredStyle:UIAlertControllerStyleActionSheet];
++        for (NSInteger i=0; i<(NSInteger)drcNames.count; ++i) {
++            NSString* name = drcNames[i];
++            if (i == ios::drc_mode()) name = [@"✓ " stringByAppendingString:name];
++            [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault
++                handler:^(UIAlertAction*) {
++                    platform::set_game_paused(false);
++                    ios::set_drc_mode((int)i);
++                }]];
++        }
++        [sheet addAction:[UIAlertAction actionWithTitle:@"Back" style:UIAlertActionStyleCancel
++            handler:^(UIAlertAction*) { [self showMenu]; }]];
++        [self present:sheet];
++    });
++    int mode = ios::drc_mode();
++    bool dual = mode >= duo::TVTop;
++    add(dual ? @"TV only" : @"Resume dual screens", ^{
++        int last = (int)[prefs() integerForKey:@"lastDual"];
++        ios::set_drc_mode(dual ? duo::Hidden : (last >= duo::TVTop && last <= duo::Docked ? last : duo::TVTop));
++        platform::set_game_paused(false);
++    });
++    if (dual) add(@"Swap TV and GamePad", ^{
++        if (mode == duo::Docked) [prefs() setBool:![prefs() boolForKey:@"diagonalSwap"] forKey:@"diagonalSwap"];
++        ios::set_drc_mode(mode == duo::Docked ? mode : (mode == duo::TVTop ? duo::PadTop : duo::TVTop));
++        platform::set_game_paused(false);
+     });
++    else add(mode == duo::Full ? @"Return to TV" : @"Open GamePad", ^{
++        ios::set_drc_mode(mode == duo::Full ? duo::Hidden : duo::Full);
++        platform::set_game_paused(false);
++    });
++    if (mode == duo::Docked) {
++        int width = duo::padPercent([prefs() integerForKey:@"landscapePadPercent"]);
++        NSString* label = width == duo::Fit ? @"Fit" : [NSString stringWithFormat:@"%d%%", width];
++        add([NSString stringWithFormat:@"GamePad size: %@", label], ^{
++            [self choose:@"GamePad width" options:@[@"Fit to original margin", @"25%", @"30%", @"35%", @"40%", @"45%", @"60%"]
++                  current:(width == duo::Fit ? 0 : width == 60 ? 6 : (width-20)/5) apply:^(NSInteger i) {
++                [prefs() setInteger:(i == 0 ? duo::Fit : i == 6 ? 60 : 20+5*i) forKey:@"landscapePadPercent"];
++                [ios::root_view_controller().view setNeedsLayout];
++                [ios::root_view_controller().view layoutIfNeeded];
++            }];
++        });
++    }
++    }
+     add(@"Edit layout ✎", ^{
+         platform::set_game_paused(false);
+         [self setEditMode:true];
+@@ -882,6 +1050,15 @@ - (void)showMenu {
+             [self loadPrefs];
+         }];
+     });
++#ifndef WWHD_NO_GAME
++    add(@"Graphics", ^{ [self showGraphics]; });
++    add([NSString stringWithFormat:@"Frame rate: %@", interp::mode() == 1 ? @"60 FPS (interpolated)" : @"30 FPS (original)"], ^{
++        bool use60 = interp::mode() != 1;
++        [prefs() setBool:use60 forKey:@"interpolate60"];
++        interp::set_mode(use60 ? 1 : 0);
++        [self showMenu];
++    });
++#endif
+     add([NSString stringWithFormat:@"Performance overlay: %@", ios::perf_overlay() ? @"On" : @"Off"], ^{
+         ios::set_perf_overlay(!ios::perf_overlay());
+         [self showMenu];
+@@ -1218,8 +1395,8 @@ - (void)drawAddPanel:(CGContextRef)g {
+     [g_view setControlsVisible:!g_hidden];
+     return g_view;
+ }
+-void set_touch_controls_drc_rect(UIView* controls, CGRect drc, bool full) {
+-    [(WWTouchControls*)controls setDrcRect:drc full:full];
++void set_touch_controls_drc_rect(UIView* controls, CGRect drc, CGRect reserved, bool full) {
++    [(WWTouchControls*)controls setDrcRect:drc reserved:reserved full:full];
+ }
+ TouchPad touch_pad() {
+     std::lock_guard<std::mutex> lk(g_mu);
+diff --git a/runtime/src/ios/ios_graphics.h b/runtime/src/ios/ios_graphics.h
+new file mode 100644
+index 0000000..74b077f
+--- /dev/null
++++ b/runtime/src/ios/ios_graphics.h
+@@ -0,0 +1,25 @@
++#pragma once
++#import <Foundation/Foundation.h>
++
++namespace gfx {
++void set_res_scale(float);
++void set_aniso(bool);
++void set_fxaa(bool);
++}
++
++namespace ios {
++inline NSArray<NSNumber*>* graphicsScales() {
++    return @[@100, @110, @125, @150, @200];
++}
++inline NSInteger graphicsPercent() {
++    NSNumber* value = @( [NSUserDefaults.standardUserDefaults integerForKey:@"graphics.scalePercent"] );
++    return [graphicsScales() containsObject:value] ? value.integerValue : 125;
++}
++inline void initializeGraphics() {
++    NSUserDefaults* prefs = NSUserDefaults.standardUserDefaults;
++    [prefs registerDefaults:@{@"graphics.scalePercent": @125, @"graphics.aniso16": @YES, @"graphics.fxaa": @NO}];
++    gfx::set_res_scale(graphicsPercent()/100.f);
++    gfx::set_aniso([prefs boolForKey:@"graphics.aniso16"]);
++    gfx::set_fxaa([prefs boolForKey:@"graphics.fxaa"]);
++}
++}
