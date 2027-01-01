@@ -4,11 +4,11 @@
 
 **Unofficial · iOS 16+ · ARM64 · Builder beta 3**
 
-Use the iPhone Duo’s display for both the TV and GamePad, or choose Wii U Pro Controller mode for full-screen gameplay. The 60 FPS option interpolates between 30 game updates per second.
+Build an IPA for iOS from your own US Wii U copy of The Legend of Zelda: The Wind Waker HD. On iPhone Duo, use a dual-screen layout for the TV and GamePad or choose Wii U Pro Controller mode for full-screen gameplay. The 60 FPS option interpolates between 30 game updates per second.
 
 [**Download Mac builder**](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.3/DuoBuilder-macOS.zip) · [Windows preview](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.3/DuoBuilder-Windows-preview.zip) · [Checksums](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.3/SHA256SUMS.txt)
 
-Build a personal iPhone IPA from your own USA Wii U copy. Your game stays on your computer. Even the lightweight IPA contains recompiled game code, so keep it private.
+Your game stays on your computer. Even the lightweight IPA contains recompiled game code, so keep it private.
 
 ## [What changed in beta 3](https://github.com/mgc-del/WindWakerHD-Duo/releases/tag/v0.1.0-beta.3)
 
@@ -79,3 +79,7 @@ The no-game iOS shell compiled and 154,560 layout cases passed. The pause menu a
 Based on [cheemu21’s iOS port](https://github.com/cheemu21/kid-with-sister-hd-ios-port/tree/d2f72324a8f5ec445aaebfb45d563a3edc6f9d75). [Credits](CREDITS.md) · [MPL 2.0](LICENSE). The source patches retain the upstream license. This independent project has no affiliation with Nintendo or the upstream teams.
 
 Game imagery and names belong to their respective owners. The code license does not grant rights to the artwork.
+
+## More Zelda projects for iPhone Duo
+
+[Majora's Mask](https://github.com/mgc-del/2Ship-Duo) · [Twilight Princess](https://github.com/mgc-del/Dusklight-Duo)
