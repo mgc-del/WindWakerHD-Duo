@@ -2,13 +2,20 @@
 
 # Wind Waker HD for iPhone Duo
 
-**Unofficial · iOS 16+ · ARM64 · Builder beta 2**
+**Unofficial · iOS 16+ · ARM64 · Builder beta 3**
 
 Use the iPhone Duo’s display for both the TV and GamePad, or choose Wii U Pro Controller mode for full-screen gameplay. The 60 FPS option interpolates between 30 game updates per second.
 
-[**Download Mac builder**](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.2/DuoBuilder-macOS.zip) · [Windows preview](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.2/DuoBuilder-Windows-preview.zip) · [Checksums](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.2/SHA256SUMS.txt)
+[**Download Mac builder**](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.3/DuoBuilder-macOS.zip) · [Windows preview](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.3/DuoBuilder-Windows-preview.zip) · [Checksums](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.3/SHA256SUMS.txt)
 
 Build a personal iPhone IPA from your own USA Wii U copy. Your game stays on your computer. Even the lightweight IPA contains recompiled game code, so keep it private.
+
+## [What changed in beta 3](https://github.com/mgc-del/WindWakerHD-Duo/releases/tag/v0.1.0-beta.3)
+
+- Opening **Items** in Pro Controller mode now keeps the picture steady. A hidden GamePad could briefly add black bars. Dual-screen layouts also switch framing faster.
+- Entering a room for the first time should show fewer gaps in the scenery. If the room is still rendering, the TV can briefly hold the last complete frame while the game and GamePad continue running.
+
+The 60 FPS target and graphics settings are unchanged. Rebuild your personal IPA to get these fixes.
 
 <p align="center">
   <a href="Gameplay.png"><img src="Gameplay.png" width="49%" alt="Landscape gameplay on the Duo"></a>
@@ -67,7 +74,7 @@ Skippable story scenes use 16:9 framing. If you see artifacts, compare the same 
 
 ## Testing and attribution
 
-The no-game iOS shell compiled and 154,560 layout cases passed. The development build has limited gameplay coverage. Full and lightweight Mac IPAs passed archive and signature checks with an extracted USA copy. The lightweight app path was exercised through the packaged builder’s command mode. Disc-image input, fresh installation and gameplay with these outputs remain untested. [Report an issue](REPORTING.md).
+The no-game iOS shell compiled and 154,560 layout cases passed. The pause menu and one room entry were checked on an iPhone Duo development build. Other rooms may still show artifacts. In beta 2, full and lightweight Mac IPAs passed archive and signature checks with an extracted USA copy. The lightweight app path was exercised through the packaged builder’s command mode. Disc-image input, fresh installation and gameplay with these outputs remain untested. [Report an issue](REPORTING.md).
 
 Based on [cheemu21’s iOS port](https://github.com/cheemu21/kid-with-sister-hd-ios-port/tree/d2f72324a8f5ec445aaebfb45d563a3edc6f9d75). [Credits](CREDITS.md) · [MPL 2.0](LICENSE). The source patches retain the upstream license. This independent project has no affiliation with Nintendo or the upstream teams.
 

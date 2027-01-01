@@ -93,8 +93,43 @@ index 0000000..624e64c
 +    }
 +    printf("%d cases passed\n",count);
 +}
+diff --git a/Testing/room_transition.cpp b/Testing/room_transition.cpp
+new file mode 100644
+index 0000000..ea35c27
+--- /dev/null
++++ b/Testing/room_transition.cpp
+@@ -0,0 +1,29 @@
++#include <initializer_list>
++#include "../runtime/src/gfx/room_transition.h"
++#include <cassert>
++#include <cstdio>
++int main() {
++    gfx::RoomTransition r;
++    assert(!r.priority(0) && !r.hold(true, 0));
++    for (int hz: {30, 60}) {
++        double dt = 1000./hz;
++        for(int j=1; j<=100; j++){
++            double now = 5000.*j;
++            r.update(true, now);
++            assert(r.priority(now) && !r.hold(false,now));
++            r.update(false,now+1500);
++            now+=1500;
++            unsigned count=0;
++            while(r.hold(true,now+count*dt)) ++count;
++            assert(count==(hz==60?5:3));
++            assert(!r.priority(now+350));
++            r.update(true, now+500);
++            assert(r.hold(true, now+500));
++            assert(!r.hold(false, now+510));
++            assert(!r.hold(true, now+515));
++            r.update(false, now+520);
++            assert(!r.hold(true, now+1200));
++        }
++    }
++    puts("Transition bounds, early completion, repeat-entry and normal-play cases passed");
++}
 diff --git a/runtime/src/aspect.cpp b/runtime/src/aspect.cpp
-index 3c59e98..690dbc3 100644
+index 3c59e98..57d85ff 100644
 --- a/runtime/src/aspect.cpp
 +++ b/runtime/src/aspect.cpp
 @@ -127,7 +127,11 @@ void set_mode(int m) {
@@ -143,6 +178,46 @@ index 3c59e98..690dbc3 100644
      bool changed = !same(a, g_game);
      // the GPU work of the frame being submitted now was built with the camera of the previous
      // frame (the painter draws the previous pass's lists): render targets follow one swap later
+@@ -217,6 +241,10 @@ extern "C" void site_025ADB38(Cpu* c) { adjust_projection_args(c, 1, 2); }
+ //     their values. Panes the game parks off the 16:9 screen are not drawn (they would show in the
+ //     extra space).
+ namespace interp { bool menu_open(); }
++#ifdef WWHD_IOS
++#include "ios/duo_layout.h"
++namespace ios { int drc_mode(); }
++#endif
+ #ifdef __ANDROID__
+ namespace gfx { bool drc_shown(); }
+ #endif
+@@ -244,7 +272,11 @@ struct RootScreens {
+ };
+ std::vector<RootScreens> g_root_tv;
+ bool root_on_tv(uint32_t root) {
+-#ifdef __ANDROID__
++#ifdef WWHD_IOS
++    // Pro Controller and Hidden still render an offscreen GamePad pass.
++    // Its menu history must never delay TV background sizing.
++    if (ios::drc_mode() == duo::Hidden) return true;
++#elif defined(__ANDROID__)
+     // the GamePad picture shown nowhere (Pro Controller mode, the TV layout): what the game draws
+     // there is never seen, so it doesn't make a layout a GamePad one. The menu's layout is drawn to
+     // both until the menu has opened on the TV: laid out for the GamePad, its background didn't
+@@ -253,7 +285,14 @@ bool root_on_tv(uint32_t root) {
+ #endif
+     std::lock_guard<std::mutex> lk(g_root_mu);
+     for (auto& e : g_root_tv)
+-        if (e.root == root) return !e.drc || g_swaps + 1 - e.drc > 30;
++        if (e.root == root) {
++#ifdef WWHD_IOS
++            // A visible GamePad can hand the menu to the TV. Wait for
++            // two distinct TV swaps to avoid racing a shared layout draw.
++            if (interp::menu_open() && e.tv > e.drc + 1 && e.tv >= g_swaps) return true;
++#endif
++            return !e.drc || g_swaps + 1 - e.drc > 30;
++        }
+     return true;  // not reported (yet): layouts are TV layouts unless seen on the GamePad
+ }
+ // the swap each layout root was last drawn at (any screen): layouts the game keeps but doesn't draw
 diff --git a/runtime/src/aspect.h b/runtime/src/aspect.h
 index ccb9aa1..d773397 100644
 --- a/runtime/src/aspect.h
@@ -181,10 +256,20 @@ index 8a0b58a..8410abb 100644
  // the game without the hook
  void peek_z(const uint32_t*, uint32_t) {}
 diff --git a/runtime/src/gfx/metal_draw.mm b/runtime/src/gfx/metal_draw.mm
-index c024a08..d252d5b 100644
+index c024a08..c37278d 100644
 --- a/runtime/src/gfx/metal_draw.mm
 +++ b/runtime/src/gfx/metal_draw.mm
-@@ -127,8 +127,9 @@ static uint64_t hash_regs(const uint32_t* regs, uint32_t first, uint32_t count,
+@@ -13,6 +13,9 @@
+ #include "gx2/gx2.h"
+ #include "gx2/gx2_cmd.h"
+ #include "metal.h"
++#ifdef WWHD_IOS
++#include "room_transition.h"
++#endif
+ #include "runtime.h"
+ #include "util/helpers/StringBuf.h"
+ 
+@@ -127,8 +130,9 @@ static uint64_t hash_regs(const uint32_t* regs, uint32_t first, uint32_t count,
  static uint32_t g_pool_pos = 0;
  constexpr uint32_t kPoolChunk = 8 << 20;
  
@@ -196,7 +281,7 @@ index c024a08..d252d5b 100644
      if (!g_pool_cur || g_pool_pos + size > g_pool_cur.length) {
          std::lock_guard<std::mutex> lk(g_pool_mutex);
          if (g_pool_cur) g_pool_used.push_back(g_pool_cur);
-@@ -144,7 +145,9 @@ static Upload upload(const void* data, uint32_t size) {
+@@ -144,7 +148,9 @@ static Upload upload(const void* data, uint32_t size) {
          g_pool_pos = 0;
      }
      Upload u{g_pool_cur, g_pool_pos};
@@ -207,7 +292,65 @@ index c024a08..d252d5b 100644
      g_pool_pos += size;
      return u;
  }
-@@ -1377,7 +1380,8 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
+@@ -493,9 +499,32 @@ static MTLStencilOperation stencil_op(uint32_t f) {
+ // (WWHD_COMPILE_WAIT_MS, default 25; the game's frame is 33 ms and the GPU needs ~4 ms of it).
+ // Pipelines built ahead of use (cache replay, head start) never wait.
+ static bool g_building_ahead = false;
++#ifdef WWHD_IOS
++static std::atomic<bool> g_fading{false};
++void set_room_transition(bool active) { g_fading.store(active, std::memory_order_relaxed); }
++static RoomTransition g_room;
++static bool g_priority = false;
++static unsigned g_pending_draws = 0;
++bool finish_room_frame() {
++    const double now = now_ms();
++    const bool active = g_fading.load(std::memory_order_relaxed);
++    const bool changed = active != g_room.fading;
++    g_room.update(active, now);
++    g_priority = g_room.priority(now);
++    const bool hold = g_room.hold(g_pending_draws != 0, now);
++    if (changed || (g_priority && g_pending_draws))
++        LOG("[room] frame %llu fade=%d pending=%u hold=%d held=%u",
++            (unsigned long long)R.frame, int(active), g_pending_draws, int(hold), g_room.held);
++    g_pending_draws = 0;
++    return hold;
++}
++#endif
+ static bool wait_compiled(const std::atomic<int>& st) {
+     static const double budgetMs = getenv("WWHD_COMPILE_WAIT_MS") ? atof(getenv("WWHD_COMPILE_WAIT_MS")) : 25.0;
+     if (g_building_ahead) return st.load(std::memory_order_acquire) == CS_READY;
++    // Already-compiled draws should not consume the wait allowance.
++    const int initial = st.load(std::memory_order_acquire);
++    if (initial != CS_PENDING) return initial == CS_READY;
+     static uint64_t frame = ~0ull;
+     static double spent = 0;
+     if (frame != R.frame) { frame = R.frame; spent = 0; }
+@@ -505,7 +534,11 @@ static bool wait_compiled(const std::atomic<int>& st) {
+         usleep(100);
+     }
+     spent += now_ms() - t0;
+-    return st.load(std::memory_order_acquire) == CS_READY;
++    const int result = st.load(std::memory_order_acquire);
++#ifdef WWHD_IOS
++    if (result == CS_PENDING) ++g_pending_draws;
++#endif
++    return result == CS_READY;
+ }
+ 
+ // Render target formats a pipeline is built for (GX2 surface formats; 0 = no attachment)
+@@ -1295,6 +1328,11 @@ static void build_pending_pipelines(int budget, int maxInFlight) {
+ 
+ // build cached pipelines whose shaders have finished compiling; a few per frame
+ void cache_warm_step() {
++#ifdef WWHD_IOS
++    // Pause speculative replay only. Draws still start their own deferred
++    // shaders and pipeline requests immediately, including under the fade.
++    if (g_priority) return;
++#endif
+     // a few background compiles per frame keep the startup burst from starving the game, and none
+     // start while the game's own compiles keep the compiler busy (WWHD_BG_COMPILES, default 8 in flight)
+     static const int maxInFlight = getenv("WWHD_BG_COMPILES") ? atoi(getenv("WWHD_BG_COMPILES")) : 8;
+@@ -1377,7 +1415,8 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
      for (int i = 0; i < 8; i++)
          if (mask & (1 << i)) colors[i] = color_target(regs, i, &colorSlices[i]);
      Surface* depth = LatteMRT::GetActiveDepthBufferMask(lcr) ? depth_target(regs, &depthSlice) : nullptr;
@@ -217,7 +360,7 @@ index c024a08..d252d5b 100644
      if (g_hires_redraw) {
          g_hires_src = colors[0]->addr;
          colors[0] = hires_surface(g_hires_color, colors[0]);
-@@ -1395,9 +1399,10 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
+@@ -1395,9 +1434,10 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
      for (auto& c : colors)
          if (c && (c->tex.width != w || c->tex.height != h)) { c = nullptr; g_skip[SK_DROPPED_COLOR]++; }
      if (!w) { g_skip[SK_NO_TARGET]++; return; }
@@ -231,7 +374,7 @@ index c024a08..d252d5b 100644
      g_target_kx = kx;
      g_target_ky = ky;
 diff --git a/runtime/src/gfx/metal_main.mm b/runtime/src/gfx/metal_main.mm
-index e7a8233..9f54f5f 100644
+index e7a8233..536b13b 100644
 --- a/runtime/src/gfx/metal_main.mm
 +++ b/runtime/src/gfx/metal_main.mm
 @@ -16,6 +16,9 @@
@@ -292,6 +435,32 @@ index e7a8233..9f54f5f 100644
      [command_buffer() presentDrawable:drawable];
  }
  
+@@ -634,6 +671,11 @@ void with_autorelease_pool(void (*fn)()) {
+ void cache_warm_step();
+ 
+ void swap() {
++    bool holdTV = false;
++#ifdef WWHD_IOS
++    bool finish_room_frame();
++    holdTV = finish_room_frame();
++#endif
+     cache_warm_step();
+     static bool sync_gpu = getenv("WWHD_SYNC_GPU") != nullptr;  // debug: no CPU/GPU overlap
+     if (sync_gpu) wait_idle();
+@@ -652,9 +694,11 @@ void swap() {
+         pendingCapture.clear();
+     }
+     if (const char* dir = capture_begin_frame()) pendingCapture = dir;
+-    note_present();
++    if (!holdTV) note_present();
+     @autoreleasepool {
+-        present(R.tv);
++        // Retain the last complete TV drawable, but keep the GamePad, GPU
++        // completion callbacks and simulation advancing on every swap.
++        if (!holdTV) present(R.tv);
+         present(R.drc);
+         [command_buffer() addCompletedHandler:^(id<MTLCommandBuffer>) { g_frames_completed++; }];
+         flush();
 diff --git a/runtime/src/gfx/metal_surfaces.mm b/runtime/src/gfx/metal_surfaces.mm
 index 64b837a..ca5e43d 100644
 --- a/runtime/src/gfx/metal_surfaces.mm
@@ -363,6 +532,50 @@ index 64b837a..ca5e43d 100644
      id<MTLTexture> old = s->tex;
      float osx = s->sx, osy = s->sy, oscale = s->scale;
      id<MTLTexture> t = make_texture(s, old.textureType, true, want);
+diff --git a/runtime/src/gfx/room_transition.h b/runtime/src/gfx/room_transition.h
+new file mode 100644
+index 0000000..98ad102
+--- /dev/null
++++ b/runtime/src/gfx/room_transition.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++// Render-thread state. Use elapsed time for the end of a fade, independently of
++// whether the game is at 30 or 60 fps. Only hold the first burst of missed draws.
++namespace gfx {
++struct RoomTransition {
++    bool fading = false;
++    double until = 0;
++    double firstMiss = -1;
++    unsigned held = 0;
++    bool finished = false;
++
++    void update(bool active, double now) {
++        if (active && !fading) {
++            firstMiss = -1;
++            held = 0;
++            finished = false;
++        }
++        if (active || fading) until = now + 350;
++        fading = active;
++    }
++    bool priority(double now) const { return fading || now < until; }
++    bool hold(bool missed, double now) {
++        if (finished || !priority(now)) return false;
++        if (!missed) {
++            if (held) finished = true;
++            return false;
++        }
++        if (firstMiss < 0) firstMiss = now;
++        if (held >= 5 || now - firstMiss >= 90) {
++            finished = true;
++            return false;
++        }
++        ++held;
++        return true;
++    }
++};
++}
 diff --git a/runtime/src/ios/Info.plist.in b/runtime/src/ios/Info.plist.in
 index 03d672b..9ef30f8 100644
 --- a/runtime/src/ios/Info.plist.in
@@ -923,6 +1136,37 @@ index bf6ce13..3594506 100644
          config::save_dir = d + "/save";
          mkdir(config::save_dir.c_str(), 0755);
          mkdir("captures", 0755);
+diff --git a/runtime/src/ios/ios_graphics.h b/runtime/src/ios/ios_graphics.h
+new file mode 100644
+index 0000000..74b077f
+--- /dev/null
++++ b/runtime/src/ios/ios_graphics.h
+@@ -0,0 +1,25 @@
++#pragma once
++#import <Foundation/Foundation.h>
++
++namespace gfx {
++void set_res_scale(float);
++void set_aniso(bool);
++void set_fxaa(bool);
++}
++
++namespace ios {
++inline NSArray<NSNumber*>* graphicsScales() {
++    return @[@100, @110, @125, @150, @200];
++}
++inline NSInteger graphicsPercent() {
++    NSNumber* value = @( [NSUserDefaults.standardUserDefaults integerForKey:@"graphics.scalePercent"] );
++    return [graphicsScales() containsObject:value] ? value.integerValue : 125;
++}
++inline void initializeGraphics() {
++    NSUserDefaults* prefs = NSUserDefaults.standardUserDefaults;
++    [prefs registerDefaults:@{@"graphics.scalePercent": @125, @"graphics.aniso16": @YES, @"graphics.fxaa": @NO}];
++    gfx::set_res_scale(graphicsPercent()/100.f);
++    gfx::set_aniso([prefs boolForKey:@"graphics.aniso16"]);
++    gfx::set_fxaa([prefs boolForKey:@"graphics.fxaa"]);
++}
++}
 diff --git a/runtime/src/ios/ios_input.mm b/runtime/src/ios/ios_input.mm
 index 177b7ce..c3ba74d 100644
 --- a/runtime/src/ios/ios_input.mm
@@ -1267,34 +1511,27 @@ index 268ed45..ceb4ed5 100644
  }
  TouchPad touch_pad() {
      std::lock_guard<std::mutex> lk(g_mu);
-diff --git a/runtime/src/ios/ios_graphics.h b/runtime/src/ios/ios_graphics.h
-new file mode 100644
-index 0000000..74b077f
---- /dev/null
-+++ b/runtime/src/ios/ios_graphics.h
-@@ -0,0 +1,25 @@
-+#pragma once
-+#import <Foundation/Foundation.h>
-+
-+namespace gfx {
-+void set_res_scale(float);
-+void set_aniso(bool);
-+void set_fxaa(bool);
-+}
-+
-+namespace ios {
-+inline NSArray<NSNumber*>* graphicsScales() {
-+    return @[@100, @110, @125, @150, @200];
-+}
-+inline NSInteger graphicsPercent() {
-+    NSNumber* value = @( [NSUserDefaults.standardUserDefaults integerForKey:@"graphics.scalePercent"] );
-+    return [graphicsScales() containsObject:value] ? value.integerValue : 125;
-+}
-+inline void initializeGraphics() {
-+    NSUserDefaults* prefs = NSUserDefaults.standardUserDefaults;
-+    [prefs registerDefaults:@{@"graphics.scalePercent": @125, @"graphics.aniso16": @YES, @"graphics.fxaa": @NO}];
-+    gfx::set_res_scale(graphicsPercent()/100.f);
-+    gfx::set_aniso([prefs boolForKey:@"graphics.aniso16"]);
-+    gfx::set_fxaa([prefs boolForKey:@"graphics.fxaa"]);
-+}
-+}
+diff --git a/runtime/src/mods/turbo.cpp b/runtime/src/mods/turbo.cpp
+index ae331b6..e7a7da1 100644
+--- a/runtime/src/mods/turbo.cpp
++++ b/runtime/src/mods/turbo.cpp
+@@ -63,6 +63,9 @@ void f_025D57E0(Cpu* c);       // fopAcM_delete
+ 
+ namespace interp { bool hold_pass(); }
+ 
++#ifdef WWHD_IOS
++namespace gfx { void set_room_transition(bool active); }
++#endif
+ namespace mods {
+ namespace {
+ const release::Data kOverlap{0x101F36CC};  // l_fopOvlpM_overlap[0] (fopOvlpM_IsPeek 025DBE00)
+@@ -256,6 +259,9 @@ void after_execute(Cpu* c, uint32_t execute_fn) {
+     static bool ovl = false;
+     if (overlap_active() != ovl) {
+         ovl = !ovl;
++#ifdef WWHD_IOS
++        gfx::set_room_transition(ovl);
++#endif
+         trace("overlap (fade) %s", ovl ? "starts" : "ends");
+     }
+     static int mode = 0;

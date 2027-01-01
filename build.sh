@@ -23,6 +23,8 @@ src="$work/source"
 if [[ $1 == --check ]]; then
   xcrun --sdk macosx clang++ -std=c++17 -framework CoreGraphics "$src/Testing/geometry.cpp" -o "$work/geometry"
   "$work/geometry"
+  xcrun --sdk macosx clang++ -std=c++17 "$src/Testing/room_transition.cpp" -o "$work/room-test"
+  "$work/room-test"
   cmake -S "$src" -B "$work/shell" -G 'Unix Makefiles' -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_BUILD_TYPE=Release -DWWHD_IOS_NO_GAME=ON
   cmake --build "$work/shell" --target wwhd --parallel 4
   echo 'Shell check passed. No game or distributable app was built.'
