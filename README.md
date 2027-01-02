@@ -2,24 +2,28 @@
 
 # Wind Waker HD for iPhone Duo
 
-**Unofficial · iOS 16+ · ARM64 · Builder beta 4**
+**Unofficial · iOS 16+ · ARM64 · Builder beta 5**
 
 Build an IPA for iOS from your own US Wii U copy of The Legend of Zelda: The Wind Waker HD. On iPhone Duo, use a dual-screen layout for the TV and GamePad or choose Wii U Pro Controller mode for full-screen gameplay. The 60 FPS option interpolates between 30 game updates per second.
 
-[**Download Mac builder**](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.4/DuoBuilder-macOS.zip) · [Windows preview](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.4/DuoBuilder-Windows-preview.zip) · [Checksums](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.4/SHA256SUMS.txt)
+[**Download Mac builder**](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.5/DuoBuilder-macOS.zip) · [Windows preview](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.5/DuoBuilder-Windows-preview.zip) · [Checksums](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.5/SHA256SUMS.txt)
 
 Your game stays on your computer. Even the lightweight IPA contains recompiled game code, so keep it private.
 
-## [What changed in beta 4](https://github.com/mgc-del/WindWakerHD-Duo/releases/tag/v0.1.0-beta.4)
+## [What changed in beta 5](https://github.com/mgc-del/WindWakerHD-Duo/releases/tag/v0.1.0-beta.5)
 
-Both builders now use the blue sailboat icon. The gameplay code is unchanged from beta 3.
+- **Controller rumble.** In Pro Controller mode, game vibration now plays through compatible controllers when iOS exposes their haptics. Support varies by controller and connection mode.
+- **Cutscene flicker.** The renderer keeps drawing data available until the GPU finishes using it. During dialogue and scene changes, it can briefly hold the previous frame to avoid showing missing textures. You may still see a short pause the first time an effect appears.
+- **Lower memory use.** The renderer reuses equivalent Metal shaders and pipelines and limits background compilation. This reduces memory pressure during sequences such as opening the pirate ship chest.
+
+The 60 FPS target, graphics settings and blue sailboat icon are unchanged. Rebuild and sign your IPA to get the fixes.
+
+**Testing on iPhone Duo.** Rumble worked on a connected controller, and the pirate ship chest opened successfully after the memory update. A replay of the Tetra conversation and Forsaken Fortress camera pan showed no repeat of the earlier flash. That replay used cached shaders. First-time scenes and the pirate room switch still need more testing.
 
 ### Fixes carried over from beta 3
 
 - Opening **Items** in Pro Controller mode now keeps the picture steady. A hidden GamePad could briefly add black bars. Dual-screen layouts also switch framing faster.
 - Entering a room for the first time should show fewer gaps in the scenery. If the room is still rendering, the TV can briefly hold the last complete frame while the game and GamePad continue running.
-
-The 60 FPS target and graphics settings are unchanged. Rebuild your personal IPA to get these fixes.
 
 <p align="center">
   <a href="Gameplay.png"><img src="Gameplay.png" width="49%" alt="Landscape gameplay on the Duo"></a>

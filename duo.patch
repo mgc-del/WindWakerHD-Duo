@@ -256,20 +256,23 @@ index 8a0b58a..8410abb 100644
  // the game without the hook
  void peek_z(const uint32_t*, uint32_t) {}
 diff --git a/runtime/src/gfx/metal_draw.mm b/runtime/src/gfx/metal_draw.mm
-index c024a08..c37278d 100644
+index c024a08..3f0bb97 100644
 --- a/runtime/src/gfx/metal_draw.mm
 +++ b/runtime/src/gfx/metal_draw.mm
-@@ -13,6 +13,9 @@
+@@ -13,6 +13,12 @@
  #include "gx2/gx2.h"
  #include "gx2/gx2_cmd.h"
  #include "metal.h"
 +#ifdef WWHD_IOS
 +#include "room_transition.h"
++#include <os/proc.h>
++#include <string_view>
++#include <map>
 +#endif
  #include "runtime.h"
  #include "util/helpers/StringBuf.h"
  
-@@ -127,8 +130,9 @@ static uint64_t hash_regs(const uint32_t* regs, uint32_t first, uint32_t count,
+@@ -127,8 +133,9 @@ static uint64_t hash_regs(const uint32_t* regs, uint32_t first, uint32_t count,
  static uint32_t g_pool_pos = 0;
  constexpr uint32_t kPoolChunk = 8 << 20;
  
@@ -281,7 +284,7 @@ index c024a08..c37278d 100644
      if (!g_pool_cur || g_pool_pos + size > g_pool_cur.length) {
          std::lock_guard<std::mutex> lk(g_pool_mutex);
          if (g_pool_cur) g_pool_used.push_back(g_pool_cur);
-@@ -144,7 +148,9 @@ static Upload upload(const void* data, uint32_t size) {
+@@ -144,7 +151,9 @@ static Upload upload(const void* data, uint32_t size) {
          g_pool_pos = 0;
      }
      Upload u{g_pool_cur, g_pool_pos};
@@ -292,7 +295,75 @@ index c024a08..c37278d 100644
      g_pool_pos += size;
      return u;
  }
-@@ -493,9 +499,32 @@ static MTLStencilOperation stencil_op(uint32_t f) {
+@@ -208,12 +217,19 @@ void pool_retire(id<MTLCommandBuffer> cmd) {
+ enum CompileState { CS_PENDING, CS_READY, CS_FAILED, CS_DEFERRED };  // deferred: translated from the cache, not compiled yet
+ 
+ struct Shader {
++    // Retain per-variant bindings and cache keys. Only the compiled Metal function is shared.
++    Shader* compiled = this;
+     uint64_t key = 0;
+     LatteDecompilerShader* dec = nullptr;
+     id<MTLFunction> fn = nil;                 // valid once state == CS_READY
+     std::atomic<int> state{CS_PENDING};
+ };
+ static std::unordered_map<uint64_t, Shader*> g_shaders;
++#ifdef WWHD_IOS
++// Shader translation buffers are immutable and owned for the lifetime of g_shaders.
++// Compare the actual source bytes, including equality after a hash collision.
++static std::unordered_map<std::string_view, Shader*> g_functions;
++#endif
+ // Metal compiles (shaders and pipelines) started and not finished yet; background work holds back while it's high
+ static std::atomic<int> g_compiles_in_flight{0};
+ // time spent per stage, reported with the skip statistics
+@@ -287,7 +303,11 @@ static void compile_msl(Shader* sh, const char* rawSrc, uint64_t key) {
+         source = [[NSString stringWithFormat:@"// %s\n%@", nonce, source]
+             stringByReplacingOccurrencesOfString:@" main0(" withString:[NSString stringWithFormat:@" %@(", entry]];
+     }
+-    if (g_sync_shaders) {
++    if (g_sync_shaders
++#ifdef WWHD_IOS
++        || g_compiles_in_flight.load() >= 6  // backpressure on first-use bursts
++#endif
++    ) {
+         NSError* err = nil;
+         id<MTLLibrary> lib = [R.device newLibraryWithSource:source options:opt error:&err];
+         if (!lib) { report_compile_error(src, key, err); sh->state = CS_FAILED; return; }
+@@ -367,6 +387,7 @@ static uint64_t stage_state_hash(const uint32_t* regs, uint64_t h, uint32_t texB
+ static std::vector<Shader*> g_deferred_shaders;
+ 
+ static void compile_deferred(Shader* s) {
++    s = s->compiled;
+     if (s->state != CS_DEFERRED) return;
+     s->state = CS_PENDING;
+     compile_msl(s, s->dec->strBuf_shaderSource->c_str(), s->key);
+@@ -409,6 +430,13 @@ static void compile_deferred(Shader* s) {
+         snprintf(name, sizeof name, "shaders/%s_%08X_%016llx.metal", vertex ? "vs" : "ps", addr, (unsigned long long)key);
+         if (FILE* f = fopen(name, "w")) { fputs(s->dec->strBuf_shaderSource->c_str(), f); fclose(f); }
+     }
++#ifdef WWHD_IOS
++    auto [owner, unique] = g_functions.emplace(s->dec->strBuf_shaderSource->c_str(), s);
++    if (!unique) {
++        s->compiled = owner->second;
++        return s;
++    }
++#endif
+     if (g_defer_compiles) {
+         s->state = CS_DEFERRED;  // cache replay: compile on first use or gradually in the background
+         g_deferred_shaders.push_back(s);
+@@ -475,6 +503,12 @@ static MTLStencilOperation stencil_op(uint32_t f) {
+     std::atomic<int> status{CS_PENDING};
+ };
+ static std::unordered_map<uint64_t, Pipeline*> g_pipelines;
++#ifdef WWHD_IOS
++// Multiple guest register sets can produce exactly the same Metal descriptor.
++// Only do the more expensive descriptor comparison on a guest-key miss.
++static std::map<std::vector<uint64_t>, Pipeline*> g_effectivePipelines;
++bool event_active();
++#endif
+ 
+ // Ambient-occlusion quirks, switchable in game (Graphics menu, O cycles; WWHD_AO_MODE=0..2 sets the start):
+ //   0 = as the hardware renders it
+@@ -493,19 +527,55 @@ static MTLStencilOperation stencil_op(uint32_t f) {
  // (WWHD_COMPILE_WAIT_MS, default 25; the game's frame is 33 ms and the GPU needs ~4 ms of it).
  // Pipelines built ahead of use (cache replay, head start) never wait.
  static bool g_building_ahead = false;
@@ -301,7 +372,9 @@ index c024a08..c37278d 100644
 +void set_room_transition(bool active) { g_fading.store(active, std::memory_order_relaxed); }
 +static RoomTransition g_room;
 +static bool g_priority = false;
++bool room_priority() { return g_priority; }
 +static unsigned g_pending_draws = 0;
++unsigned probePending = 0;
 +bool finish_room_frame() {
 +    const double now = now_ms();
 +    const bool active = g_fading.load(std::memory_order_relaxed);
@@ -312,6 +385,7 @@ index c024a08..c37278d 100644
 +    if (changed || (g_priority && g_pending_draws))
 +        LOG("[room] frame %llu fade=%d pending=%u hold=%d held=%u",
 +            (unsigned long long)R.frame, int(active), g_pending_draws, int(hold), g_room.held);
++    probePending = g_pending_draws;
 +    g_pending_draws = 0;
 +    return hold;
 +}
@@ -325,7 +399,16 @@ index c024a08..c37278d 100644
      static uint64_t frame = ~0ull;
      static double spent = 0;
      if (frame != R.frame) { frame = R.frame; spent = 0; }
-@@ -505,7 +534,11 @@ static bool wait_compiled(const std::atomic<int>& st) {
++    double limit = budgetMs;
++#ifdef WWHD_IOS
++    // Allow a cut or room change a single bounded wait across all required draws.
++    // Do not increase the ordinary gameplay budget or wait on speculative work.
++    if (event_active() || g_priority) limit = std::max(limit, 100.0);
++#endif
+     double t0 = now_ms();
+     while (st.load(std::memory_order_acquire) == CS_PENDING) {
+-        if (spent + (now_ms() - t0) >= budgetMs) break;
++        if (spent + (now_ms() - t0) >= limit) break;
          usleep(100);
      }
      spent += now_ms() - t0;
@@ -338,19 +421,224 @@ index c024a08..c37278d 100644
  }
  
  // Render target formats a pipeline is built for (GX2 surface formats; 0 = no attachment)
-@@ -1295,6 +1328,11 @@ static void build_pending_pipelines(int budget, int maxInFlight) {
+@@ -521,8 +591,10 @@ static bool wait_compiled(const std::atomic<int>& st) {
+     for (int i = 0; i < 8; i++)
+         if (tf.color[i]) cfmt[i] = format_info(tf.color[i], false);
+     if (tf.depth) dfmt = format_info(tf.depth, true);
+-    uint64_t h = hash_bytes(&vs, sizeof(vs));
+-    h = hash_bytes(&ps, sizeof(ps), h);
++    // Manual fetch has no vertex descriptor. Keep separate keys where vertex mappings matter.
++    auto* vertexKey = fs->mtlFetchVertexManually ? vs->compiled : vs;
++    uint64_t h = hash_bytes(&vertexKey, sizeof(vertexKey));
++    h = hash_bytes(&ps->compiled, sizeof(ps->compiled), h);
+     h ^= fsKey;
+     for (int i = 0; i < 8; i++) {
+         uint32_t f = tf.color[i] ? (uint32_t)cfmt[i].pixel : 0;
+@@ -536,13 +608,15 @@ static bool wait_compiled(const std::atomic<int>& st) {
+     auto it = g_pipelines.find(h);
+     if (it != g_pipelines.end())
+         return wait_compiled(it->second->status) ? it->second->state : nil;
+-    auto* pl = new Pipeline();
+-    g_pipelines[h] = pl;
+-    cache_record_pipeline(regs, vs, ps, fsKey, tf);
++#ifdef WWHD_IOS
++    std::vector<uint64_t> effective = {uintptr_t(vs->compiled), uintptr_t(ps->compiled), df,
++        uint64_t(tf.depth && dfmt.stencil), uint64_t(fs->mtlFetchVertexManually)};
++    effective.reserve(100);
++#endif
+ 
+     MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+-    d.vertexFunction = vs->fn;
+-    d.fragmentFunction = ps->fn;
++    d.vertexFunction = vs->compiled->fn;
++    d.fragmentFunction = ps->compiled->fn;
+     if (!fs->mtlFetchVertexManually) {
+         MTLVertexDescriptor* vd = [MTLVertexDescriptor vertexDescriptor];
+         for (auto& g : fs->bufferGroups) {
+@@ -552,6 +626,10 @@ static bool wait_compiled(const std::atomic<int>& st) {
+                 auto& a = g.attrib[j];
+                 sint32 loc = vs->dec->resourceMapping.attributeMapping[a.semanticId];
+                 if (loc < 0) continue;
++#ifdef WWHD_IOS
++                effective.insert(effective.end(), {1, uint64_t(loc), uint64_t(a.offset),
++                    uint64_t(GET_MTL_VERTEX_BUFFER_INDEX(a.attributeBufferIndex)), uint64_t(GetMtlVertexFormat(a.format))});
++#endif
+                 vd.attributes[loc].offset = a.offset;
+                 vd.attributes[loc].bufferIndex = GET_MTL_VERTEX_BUFFER_INDEX(a.attributeBufferIndex);
+                 vd.attributes[loc].format = (MTLVertexFormat)GetMtlVertexFormat(a.format);
+@@ -568,6 +646,10 @@ static bool wait_compiled(const std::atomic<int>& st) {
+                 layout.stepFunction = instanced ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+             }
+             layout.stride = (stride + 3) & ~3u;
++#ifdef WWHD_IOS
++            effective.insert(effective.end(), {2, uint64_t(GET_MTL_VERTEX_BUFFER_INDEX(g.attributeBufferIndex)),
++                layout.stride, uint64_t(layout.stepFunction), layout.stepRate});
++#endif
+         }
+         d.vertexDescriptor = vd;
+     }
+@@ -580,7 +662,12 @@ static bool wait_compiled(const std::atomic<int>& st) {
+         uint32_t m = (targetMask >> (4 * i)) & 0xF;
+         ca.writeMask = ((m & 1) ? MTLColorWriteMaskRed : 0) | ((m & 2) ? MTLColorWriteMaskGreen : 0) |
+                        ((m & 4) ? MTLColorWriteMaskBlue : 0) | ((m & 8) ? MTLColorWriteMaskAlpha : 0);
+-        if ((blendMask & (1 << i)) && cfmt[i].kind == FormatInfo::FLOAT) {
++        const bool blendEnabled = (blendMask & (1 << i)) && cfmt[i].kind == FormatInfo::FLOAT;
++#ifdef WWHD_IOS
++        effective.insert(effective.end(), {3, uint64_t(i), uint64_t(cfmt[i].pixel), m,
++            uint64_t(blendEnabled), blendEnabled ? regs[REGADDR::CB_BLEND0_CONTROL + i] : 0u});
++#endif
++        if (blendEnabled) {
+             LATTE_CB_BLENDN_CONTROL b;
+             uint32_t raw = regs[REGADDR::CB_BLEND0_CONTROL + i];
+             memcpy(&b, &raw, 4);
+@@ -603,7 +690,25 @@ static bool wait_compiled(const std::atomic<int>& st) {
+         d.depthAttachmentPixelFormat = dfmt.pixel;
+         if (dfmt.stencil) d.stencilAttachmentPixelFormat = dfmt.pixel;
+     }
+-    if (g_sync_shaders) {
++#ifdef WWHD_IOS
++    auto [match, fresh] = g_effectivePipelines.try_emplace(std::move(effective), nullptr);
++    if (!fresh) {
++        auto* existing = match->second;
++        g_pipelines[h] = existing;
++        return wait_compiled(existing->status) ? existing->state : nil;
++    }
++#endif
++    auto* pl = new Pipeline();
++#ifdef WWHD_IOS
++    match->second = pl;
++#endif
++    g_pipelines[h] = pl;
++    cache_record_pipeline(regs, vs, ps, fsKey, tf);
++    if (g_sync_shaders
++#ifdef WWHD_IOS
++        || g_compiles_in_flight.load() >= 6  // backpressure on first-use bursts
++#endif
++    ) {
+         NSError* err = nil;
+         double t0 = now_ms();
+         pl->state = [R.device newRenderPipelineStateWithDescriptor:d error:&err];
+@@ -976,6 +1081,14 @@ static void bind_stage(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, Sh
+         uint32_t off = 0;
+         id<MTLBuffer> gb = addr ? guest_buffer(addr, &off) : nil;
+         if (!gb) continue;
++#ifdef WWHD_IOS
++        // The game can rewrite a material before the GPU consumes a deferred draw.
++        if (size > 0 && size <= 4096) {
++            if (vertex) [enc setVertexBytes:mem::ptr(addr) length:size atIndex:binding];
++            else [enc setFragmentBytes:mem::ptr(addr) length:size atIndex:binding];
++            continue;
++        }
++#endif
+         if (g_snapshot) {
+             Upload u = upload(mem::ptr(addr), size);
+             if (vertex) [enc setVertexBuffer:u.buf offset:u.offset atIndex:binding];
+@@ -1252,7 +1365,15 @@ static void cache_load() {
+         g_defer_compiles = false;
+     }
+     void headstart_load();  // shader_headstart.mm
++#ifdef WWHD_IOS
++    // Warm a bounded recent subset. Avoid scanning 80k+ recipes on each frame.
++    if (g_pending_pipelines.size() > 2048)
++        g_pending_pipelines.erase(g_pending_pipelines.begin(), g_pending_pipelines.end()-2048);
++    LOG("[metal-mem] unique=%zu variants=%zu warm=%zu freeMB=%llu", g_functions.size(), g_shaders.size(),
++        g_pending_pipelines.size(), (unsigned long long)(os_proc_available_memory() >> 20));
++#else
+     headstart_load();
++#endif
+     g_cache_out = fopen(path.c_str(), "ab");
+     if (shaders || pipelines)
+         LOG("[gfx] shader cache: replayed %zu shaders, %zu pipelines queued (%.0f ms) from %s", shaders, pipelines,
+@@ -1272,13 +1393,13 @@ static void build_pending_pipelines(int budget, int maxInFlight) {
+         auto vi = g_shaders.find(r.vsKey), pi = g_shaders.find(r.psKey);
+         auto fi = g_fetch.find(r.fsKey);
+         if (vi == g_shaders.end() || pi == g_shaders.end() || fi == g_fetch.end() || !fi->second ||
+-            vi->second->state == CS_FAILED || pi->second->state == CS_FAILED) {
++            vi->second->compiled->state == CS_FAILED || pi->second->compiled->state == CS_FAILED) {
+             g_pending_pipelines[i] = g_pending_pipelines.back();  // unusable recipe
+             g_pending_pipelines.pop_back();
+             g_recipes_dropped++;
+             continue;
+         }
+-        if (vi->second->state != CS_READY || pi->second->state != CS_READY) { i++; continue; }
++        if (vi->second->compiled->state != CS_READY || pi->second->compiled->state != CS_READY) { i++; continue; }
+         for (int k = 0; k < 8; k++) regs[REGADDR::CB_BLEND0_CONTROL + k] = r.blend[k];
+         regs[REGADDR::CB_COLOR_CONTROL] = r.colorControl;
+         regs[REGADDR::CB_TARGET_MASK] = r.targetMask;
+@@ -1295,17 +1416,48 @@ static void build_pending_pipelines(int budget, int maxInFlight) {
  
  // build cached pipelines whose shaders have finished compiling; a few per frame
  void cache_warm_step() {
 +#ifdef WWHD_IOS
 +    // Pause speculative replay only. Draws still start their own deferred
 +    // shaders and pipeline requests immediately, including under the fade.
-+    if (g_priority) return;
++    if (g_priority || event_active()) return;
++    // Avoid compiling a whole playthrough's worth of Metal objects in every session.
++    // Historical recipes remain on disk. Missing functions compile on demand.
++    if (g_pending_pipelines.empty() || g_recipes_built >= 2048 || os_proc_available_memory() < 512ull*1024*1024) return;
 +#endif
      // a few background compiles per frame keep the startup burst from starving the game, and none
      // start while the game's own compiles keep the compiler busy (WWHD_BG_COMPILES, default 8 in flight)
      static const int maxInFlight = getenv("WWHD_BG_COMPILES") ? atoi(getenv("WWHD_BG_COMPILES")) : 8;
-@@ -1377,7 +1415,8 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
++#ifdef WWHD_IOS
++    static std::vector<Shader*> warmList;
++    static bool initialized = false;
++    if (!initialized) {
++        initialized = true;
++        for (const auto& recipe : g_pending_pipelines)
++            for (auto key : {recipe.vsKey, recipe.psKey}) {
++                auto found = g_shaders.find(key);
++                if (found != g_shaders.end()) warmList.push_back(found->second);
++            }
++    }
++    // Prioritize recipes that will be used together. Other translated functions stay deferred.
++    if (g_pending_pipelines.empty()) return;
++    for (int n = 0; n < 8 && !warmList.empty() && g_compiles_in_flight < 4; ++n) {
++        compile_deferred(warmList.back());
++        warmList.pop_back();
++    }
++#else
+     for (int n = 0; n < 16 && !g_deferred_shaders.empty() && g_compiles_in_flight < maxInFlight;) {
+         Shader* s = g_deferred_shaders.back();
+         g_deferred_shaders.pop_back();
+         if (s->state == CS_DEFERRED) { compile_deferred(s); n++; }
+     }
++#endif
+     static bool queued = false;
+     if (!g_pending_pipelines.empty()) queued = true;
++#ifdef WWHD_IOS
++    build_pending_pipelines(4, std::min(maxInFlight, 4));
++#else
+     build_pending_pipelines(16, maxInFlight);
++#endif
+     if (queued && g_pending_pipelines.empty()) {
+         queued = false;
+         LOG("[gfx] background pipelines done by frame %llu: %zu built, %zu unresolved", (unsigned long long)R.frame,
+@@ -1325,6 +1477,10 @@ void report_skips() {
+     for (int i = 0; i < SK_COUNT; i++)
+         if (g_skip[i]) n += snprintf(buf + n, sizeof buf - n, " %s=%llu", kSkipNames[i], (unsigned long long)g_skip[i]);
+     if (n) LOG("[gfx] skipped draws:%s", buf);
++#ifdef WWHD_IOS
++    LOG("[metal-mem] unique=%zu variants=%zu pipelines=%zu metal=%zu freeMB=%llu", g_functions.size(), g_shaders.size(),
++        g_pipelines.size(), g_effectivePipelines.size(), (unsigned long long)(os_proc_available_memory() >> 20));
++#endif
+     LOG("[gfx] %zu shaders, %zu pipelines; ms decompile %.0f, msl %.0f, pipeline %.0f", g_shaders.size(), g_pipelines.size(),
+         g_t_decompile, g_t_msl, g_t_pipeline);
+     extern uint64_t g_stat_full_checks, g_stat_uploads, g_stat_invalidates, g_stat_invalidated_surfaces;
+@@ -1362,10 +1518,10 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
+     }
+     Shader* vs = get_shader(regs, true, fs, fsKey);
+     Shader* ps = get_shader(regs, false, fs, fsKey);
+-    if (!vs || !ps || vs->state == CS_FAILED || ps->state == CS_FAILED) { g_skip[SK_NO_SHADER]++; return; }
++    if (!vs || !ps || vs->compiled->state == CS_FAILED || ps->compiled->state == CS_FAILED) { g_skip[SK_NO_SHADER]++; return; }
+     compile_deferred(vs);
+     compile_deferred(ps);
+-    if (!wait_compiled(vs->state) || !wait_compiled(ps->state)) {
++    if (!wait_compiled(vs->compiled->state) || !wait_compiled(ps->compiled->state)) {
+         g_skip[SK_COMPILING]++;
+         return;
+     }
+@@ -1377,7 +1533,8 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
      for (int i = 0; i < 8; i++)
          if (mask & (1 << i)) colors[i] = color_target(regs, i, &colorSlices[i]);
      Surface* depth = LatteMRT::GetActiveDepthBufferMask(lcr) ? depth_target(regs, &depthSlice) : nullptr;
@@ -360,7 +648,7 @@ index c024a08..c37278d 100644
      if (g_hires_redraw) {
          g_hires_src = colors[0]->addr;
          colors[0] = hires_surface(g_hires_color, colors[0]);
-@@ -1395,9 +1434,10 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
+@@ -1395,9 +1552,10 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
      for (auto& c : colors)
          if (c && (c->tex.width != w || c->tex.height != h)) { c = nullptr; g_skip[SK_DROPPED_COLOR]++; }
      if (!w) { g_skip[SK_NO_TARGET]++; return; }
@@ -373,8 +661,17 @@ index c024a08..c37278d 100644
      }
      g_target_kx = kx;
      g_target_ky = ky;
+@@ -1642,7 +1800,7 @@ bool headstart_translate(const uint32_t* regs, bool vertex, bool compileNow) {
+     if (s && compileNow) compile_deferred(s);
+     g_cache_replaying = replaying;
+     g_defer_compiles = defer;
+-    return s && s->state != CS_FAILED;
++    return s && s->compiled->state != CS_FAILED;
+ }
+ 
+ // Metal compiles (shaders and pipelines) that haven't finished yet
 diff --git a/runtime/src/gfx/metal_main.mm b/runtime/src/gfx/metal_main.mm
-index e7a8233..536b13b 100644
+index e7a8233..48db41f 100644
 --- a/runtime/src/gfx/metal_main.mm
 +++ b/runtime/src/gfx/metal_main.mm
 @@ -16,6 +16,9 @@
@@ -387,7 +684,134 @@ index e7a8233..536b13b 100644
  
  // gameplay mods (runtime/src/mods): HUD drawn into the TV image
  namespace mods { void draw_overlay(id<MTLCommandBuffer> cmd, id<MTLTexture> tex); }
-@@ -607,6 +610,19 @@ static void present(Screen& scr) {
+@@ -187,7 +190,79 @@ fragment float4 present_fs(VOut in [[stage_in]], texture2d<float> tex [[texture(
+ bool fxaa_enabled() { return g_fxaa.load(std::memory_order_relaxed); }
+ void set_fxaa(bool v) { g_fxaa = v; LOG("[gfx] edge smoothing (FXAA) %s", v ? "on" : "off"); }
+ 
++#ifdef WWHD_IOS
++struct EventGuard {
++    unsigned held = 0;
++    double lastMiss = -1, start = 0;
++    bool hold(bool active, unsigned pending, double ms) {
++        if (!active) { held = 0; lastMiss = -1; return false; }
++        if (!pending) return false;
++        if (lastMiss < 0 || ms - lastMiss > 150) { start = ms; held = 0; }
++        lastMiss = ms;
++        if (held >= 2 || ms - start >= 60) return false;
++        ++held;
++        return true;
++    }
++};
++static std::atomic<int> g_probeMode{0};
++bool event_active() { return g_probeMode.load(std::memory_order_relaxed) != 0; }
++void set_probe_mode(int mode) { g_probeMode.store(mode, std::memory_order_relaxed); }
++static id<MTLComputePipelineState> probePipeline;
++static void init_probe() {
++    NSString *source = @R"(
++#include <metal_stdlib>
++using namespace metal;
++kernel void sampleTV(texture2d<float,access::read> tex [[texture(0)]],
++                     device float *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
++    uint2 xy = ((2u*p+1u)*uint2(tex.get_width(),tex.get_height()))/16u;
++    float3 rgb = tex.read(xy).rgb;
++    out[p.y*8+p.x] = max(rgb.r,max(rgb.g,rgb.b));
++}
++)";
++    NSError *error = nil;
++    id<MTLLibrary> lib = [R.device newLibraryWithSource:source options:nil error:&error];
++    if (lib) probePipeline = [R.device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"sampleTV"] error:&error];
++    LOG("[probe] %s", probePipeline ? "ready" : (error.localizedDescription.UTF8String ?: "unavailable"));
++}
++// Sample only the TV surface during events. Never wait for the GPU or save images.
++static void probeTV(id<MTLTexture> tex) {
++    int mode = g_probeMode.load(std::memory_order_relaxed);
++    if (!mode || !probePipeline) return;
++    id<MTLBuffer> values = [R.device newBufferWithLength:64*sizeof(float) options:MTLResourceStorageModeShared];
++    if (!values) return;
++    id<MTLCommandBuffer> cmd = command_buffer();
++    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
++    if (!enc) return;
++    [enc setComputePipelineState:probePipeline];
++    [enc setTexture:tex atIndex:0];
++    [enc setBuffer:values offset:0 atIndex:0];
++    [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
++    [enc endEncoding];
++    const unsigned long long frame = R.frame;
++    extern unsigned probePending;
++    const unsigned pending = probePending;
++    [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
++        if (done.status != MTLCommandBufferStatusCompleted) {
++            LOG("[probe] GPU error at frame %llu: %s", frame, done.error.localizedDescription.UTF8String ?: "?");
++            return;
++        }
++        float peak = 0;
++        const float *v = (const float*)values.contents;
++        for (int i=0; i<64; ++i) peak = std::max(peak, v[i]);
++        static std::atomic<unsigned long long> lastDark{0};
++        const bool dark = peak < 0.001f;
++        const bool wasDark = lastDark.load() + 1 == frame;
++        if (dark) lastDark.store(frame);
++        if (dark != wasDark || pending || frame % 300 == 0)
++            LOG("[probe] frame=%llu event=%d peak=%.4f pending=%u", frame, mode, peak, pending);
++    }];
++}
++#endif
++
+ static void create_present_pipeline() {
++#ifdef WWHD_IOS
++    init_probe();
++#endif
+     NSError* err = nil;
+     id<MTLLibrary> lib = [R.device newLibraryWithSource:[NSString stringWithUTF8String:kPresentShader] options:nil error:&err];
+     if (!lib) fatal("present shader: %s", err.localizedDescription.UTF8String);
+@@ -267,8 +342,18 @@ PerfSample perf_sample() {
+     return p;
+ }
+ 
++// A flush or the chunk boundary in end_encoder() can submit and clear
++// R.cmd before DrawDone. Remember the most recent batch using guest
++// buffers. Presentation-only commits do not introduce a wait.
++#ifdef WWHD_IOS
++static id<MTLCommandBuffer> lastGuestBatch;
++static unsigned lateBatches;
++#endif
+ void end_encoder() {
+     if (R.enc) {
++#ifdef WWHD_IOS
++        lastGuestBatch = R.cmd;
++#endif
+         [R.enc endEncoding];
+         R.enc = nil;
+         // submit work in chunks so the GPU starts while the frame is still being built (like the
+@@ -310,6 +395,17 @@ void wait_idle() {
+         [c commit];
+         R.cmd = nil;
+         [c waitUntilCompleted];
++#ifdef WWHD_IOS
++        // A single Metal queue orders earlier batches before c.
++        lastGuestBatch = nil;
++    } else if (lastGuestBatch) {
++        id<MTLCommandBuffer> previous = lastGuestBatch;
++        lastGuestBatch = nil;
++        if (previous.status < MTLCommandBufferStatusCompleted) {
++            ++lateBatches;
++            [previous waitUntilCompleted];
++        }
++#endif
+     }
+ }
+ 
+@@ -599,6 +695,9 @@ static void present(Screen& scr) {
+     if (scr.layer.pixelFormat != want) scr.layer.pixelFormat = want;
+     id<CAMetalDrawable> drawable = scr.visible ? [scr.layer nextDrawable] : nil;
+     if (!drawable) return;
++#ifdef WWHD_IOS
++    if (&scr == &R.tv) probeTV(scr.tex);
++#endif
+     MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+     rp.colorAttachments[0].texture = drawable.texture;
+     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+@@ -607,6 +706,19 @@ static void present(Screen& scr) {
      id<MTLRenderCommandEncoder> e = [command_buffer() renderCommandEncoderWithDescriptor:rp];
      float dw = drawable.texture.width, dh = drawable.texture.height;
      float sa = (float)scr.tex.width / scr.tex.height, da = dw / dh;
@@ -407,7 +831,7 @@ index e7a8233..536b13b 100644
      float rect[4] = {0, 0, 1, 1};
      if (da > sa) { rect[2] = sa / da; rect[0] = (1 - rect[2]) / 2; }
      else { rect[3] = da / sa; rect[1] = (1 - rect[3]) / 2; }
-@@ -619,6 +635,27 @@ static void present(Screen& scr) {
+@@ -619,6 +731,27 @@ static void present(Screen& scr) {
      [e setFragmentSamplerState:R.linearClamp atIndex:0];
      [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
      [e endEncoding];
@@ -435,7 +859,7 @@ index e7a8233..536b13b 100644
      [command_buffer() presentDrawable:drawable];
  }
  
-@@ -634,6 +671,11 @@ void with_autorelease_pool(void (*fn)()) {
+@@ -634,6 +767,20 @@ void with_autorelease_pool(void (*fn)()) {
  void cache_warm_step();
  
  void swap() {
@@ -443,11 +867,20 @@ index e7a8233..536b13b 100644
 +#ifdef WWHD_IOS
 +    bool finish_room_frame();
 +    holdTV = finish_room_frame();
++    // Only suppress incomplete event frames outside fades. Never block simulation.
++    static EventGuard guard;
++    extern unsigned probePending;
++    extern bool room_priority();
++    if (guard.hold(g_probeMode.load(std::memory_order_relaxed) != 0 && !room_priority(),
++                   probePending, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-6)) {
++        LOG("[event] holding frame %llu pending=%u", (unsigned long long)R.frame, probePending);
++        holdTV = true;
++    }
 +#endif
      cache_warm_step();
      static bool sync_gpu = getenv("WWHD_SYNC_GPU") != nullptr;  // debug: no CPU/GPU overlap
      if (sync_gpu) wait_idle();
-@@ -652,9 +694,11 @@ void swap() {
+@@ -652,14 +799,20 @@ void swap() {
          pendingCapture.clear();
      }
      if (const char* dir = capture_begin_frame()) pendingCapture = dir;
@@ -461,6 +894,15 @@ index e7a8233..536b13b 100644
          present(R.drc);
          [command_buffer() addCompletedHandler:^(id<MTLCommandBuffer>) { g_frames_completed++; }];
          flush();
+     }
+     if (R.frame % 300 == 1) {
++#ifdef WWHD_IOS
++        LOG("[fence] frame %llu pending batches waited=%u", (unsigned long long)R.frame, lateBatches);
++        lateBatches = 0;
++#endif
+         LOG("[gfx] frame %llu, %llu draws so far, GPU %.1f ms/frame", (unsigned long long)R.frame, (unsigned long long)R.drawCount,
+             g_gpu_ns.exchange(0) / 1e6 / 300.0);
+         void report_skips();
 diff --git a/runtime/src/gfx/metal_surfaces.mm b/runtime/src/gfx/metal_surfaces.mm
 index 64b837a..ca5e43d 100644
 --- a/runtime/src/gfx/metal_surfaces.mm
@@ -1168,10 +1610,19 @@ index 0000000..74b077f
 +}
 +}
 diff --git a/runtime/src/ios/ios_input.mm b/runtime/src/ios/ios_input.mm
-index 177b7ce..c3ba74d 100644
+index 177b7ce..886a978 100644
 --- a/runtime/src/ios/ios_input.mm
 +++ b/runtime/src/ios/ios_input.mm
-@@ -75,6 +75,13 @@ static void update_controller_ui() {
+@@ -2,6 +2,8 @@
+ // input_map.h) and the touch controls (ios_touch.mm), merged into one GamePad state.
+ #import <GameController/GameController.h>
+ #import <UIKit/UIKit.h>
++#import <CoreHaptics/CoreHaptics.h>
++#include <cstring>
+ 
+ #include <atomic>
+ #include <chrono>
+@@ -75,6 +77,13 @@ static void update_controller_ui() {
      static const bool always_touch = getenv("WWHD_TOUCH_ALWAYS") != nullptr;
      ios::set_touch_controls_hidden(any && !always_touch);
      for (GCController* c in [GCController controllers]) {
@@ -1185,15 +1636,203 @@ index 177b7ce..c3ba74d 100644
          // the Home / PS button belongs to the game (input_map's kPadHome), not the system
          if (@available(iOS 14.0, *)) {
              if (c.extendedGamepad.buttonHome) c.extendedGamepad.buttonHome.preferredSystemGestureState = GCSystemGestureStateDisabled;
-@@ -111,7 +118,7 @@ void init() {
+@@ -84,10 +93,13 @@ static void update_controller_ui() {
+     }
+ }
+ 
++static void motorInit();
++static void motorStop();
+ void init() {
+     input_map::load_startup();
+     dispatch_async(dispatch_get_main_queue(), ^{
+         GCController.shouldMonitorBackgroundEvents = NO;
++        motorInit();
+         for (NSNotificationName n in @[ GCControllerDidConnectNotification, GCControllerDidDisconnectNotification ])
+             [[NSNotificationCenter defaultCenter] addObserverForName:n object:nil queue:nil
+                                                           usingBlock:^(NSNotification* note) {
+@@ -111,7 +123,7 @@ void init() {
  
  static std::atomic<bool> g_pro{getenv("WWHD_PRO_CONTROLLER") != nullptr};
  bool pro_controller() { return g_pro.load(std::memory_order_relaxed); }
 -void set_pro_controller(bool on) { g_pro = on; LOG("[input] controllers act as %s", on ? "Pro Controller" : "GamePad"); }
-+void set_pro_controller(bool on) { g_pro = on; ios::controller_changed(); LOG("[input] controllers act as %s", on ? "Pro Controller" : "GamePad"); }
++void set_pro_controller(bool on) { g_pro = on; dispatch_async(dispatch_get_main_queue(), ^{ motorStop(); }); ios::controller_changed(); LOG("[input] controllers act as %s", on ? "Pro Controller" : "GamePad"); }
  
  PadState read(bool) {
      ios::TouchPad t = ios::touch_pad();
+@@ -130,23 +142,160 @@ PadState read(bool) {
+     return s;
+ }
+ 
+-// GamePad rumble: a short haptic tap per pattern (the phone has one motor and no level control)
++// Controller engines and pattern players are confined to the main queue.
++static GCController *motorPad;
++static CHHapticEngine *motorEngine;
++static id<CHHapticPatternPlayer> motorPlayer;
++static bool looping;
++static unsigned route;
++static void motorTest();
++
++static void motorStop() {
++    [motorPlayer stopAtTime:CHHapticTimeImmediate error:nil];
++    motorPlayer = nil;
++    looping = false;
++}
++static void motorReset() {
++    motorStop();
++    [motorEngine stopWithCompletionHandler:nil];
++    motorEngine = nil;
++    motorPad = nil;
++}
++static void selectMotor() {
++    GCController *pad = GCController.current;
++    if (!pad.extendedGamepad) {
++        for (GCController *candidate in GCController.controllers)
++            if (candidate.extendedGamepad && candidate.haptics) { pad = candidate; break; }
++    }
++    if (pad == motorPad && motorEngine) return;
++    motorReset();
++    if (!pad) return;
++    motorPad = pad;
++    NSArray *choices = @[GCHapticsLocalityHandles, GCHapticsLocalityDefault,
++        GCHapticsLocalityLeftHandle, GCHapticsLocalityRightHandle, GCHapticsLocalityAll];
++    for (unsigned i = 0; i < choices.count; ++i) {
++        NSString *location = choices[(route+i)%choices.count];
++        if (![pad.haptics.supportedLocalities containsObject:location] &&
++            ![location isEqual:GCHapticsLocalityDefault]) continue;
++        motorEngine = [pad.haptics createEngineWithLocality:location];
++        if (motorEngine) {
++            LOG("[motor] route %s", location.UTF8String);
++            route = (route+i)%choices.count;
++            break;
++        }
++    }
++    LOG("[motor] %s controller haptics %s", pad.vendorName.UTF8String ?: "?", motorEngine ? "available" : "unavailable");
++    if (!motorEngine) return;
++    __weak CHHapticEngine *owner = motorEngine;
++    motorEngine.resetHandler = ^{
++        dispatch_async(dispatch_get_main_queue(), ^{ if (owner == motorEngine) motorReset(); });
++    };
++    motorEngine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if (owner && owner == motorEngine) { motorPlayer = nil; looping = false; }
++        });
++    };
++}
++static void motorInit() {
++    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
++    for (NSNotificationName name in @[GCControllerDidConnectNotification, GCControllerDidDisconnectNotification,
++            GCControllerDidBecomeCurrentNotification, UIApplicationDidBecomeActiveNotification,
++            UIApplicationWillResignActiveNotification]) {
++        [nc addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
++            if ([note.name isEqual:UIApplicationWillResignActiveNotification]) motorReset();
++            else if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) selectMotor();
++        }];
++    }
++    selectMotor();
++    if (getenv("WWHD_TEST_MOTOR"))
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3*NSEC_PER_SEC), dispatch_get_main_queue(), ^{ motorTest(); });
++}
++struct MotorBits {
++    uint8_t data[15]{};
++    int length = 0;
++    bool on(int i) const { return (data[i / 8] >> (i % 8)) & 1; }
++};
++static void motorPlay(MotorBits bits, bool hold, unsigned attempt=0) {
++    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
++    if (hold && looping) return;
++    motorStop();
++    if (!hold && !bits.length) return;
++    NSMutableArray *events = [NSMutableArray array];
++    for (int i = 0; i < bits.length;) {
++        if (!bits.on(i)) { ++i; continue; }
++        int start = i++;
++        while (i < bits.length && bits.on(i)) ++i;
++        [events addObject:[[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
++            parameters:@[[[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f]]
++            relativeTime:start / 120.0 duration:(hold ? GCHapticDurationInfinite : (i - start) / 120.0)]];
++    }
++    if (!events.count) return;
++    if (!motorEngine) {
++        // Preserve the existing touch-only GamePad feedback.
++        if (!hold && !motorPad) {
++            static CFTimeInterval last = 0;
++            CFTimeInterval now = CACurrentMediaTime();
++            if (now - last < 0.12) return;
++            last = now;
++            static UIImpactFeedbackGenerator *tap = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
++            [tap impactOccurred];
++        }
++        return;
++    }
++    NSError *error = nil;
++    const char *stage = "engine";
++    if ([motorEngine startAndReturnError:&error]) {
++        stage = "pattern";
++        CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:events parameters:@[] error:&error];
++        if (pattern) {
++            stage = "player";
++            motorPlayer = [motorEngine createPlayerWithPattern:pattern error:&error];
++            if (motorPlayer) {
++                stage = "start";
++                if ([motorPlayer startAtTime:CHHapticTimeImmediate error:&error]) {
++                    looping = hold;
++                    static unsigned logged = 0;
++                    if (logged++ < 20) LOG("[motor] started %s", hold ? "Pro" : "GamePad");
++                    return;
++                }
++            }
++        }
++    }
++    LOG("[motor] %s failed: %s %ld %s", stage, error.domain.UTF8String ?: "?",
++        (long)error.code, error.localizedDescription.UTF8String ?: "?");
++    motorReset();
++    ++route;
++    selectMotor();
++    if (attempt < 2 && motorEngine) motorPlay(bits, hold, attempt+1);
++}
++static void motorTest() {
++    if (!motorEngine) return;
++    LOG("[motor] test pulse");
++    MotorBits full;
++    full.length = 120;
++    memset(full.data, 0xff, sizeof full.data);
++    motorPlay(full, true);
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400*NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ motorStop(); });
++}
+ void rumble(const uint8_t* pattern, int bits) {
+-    if (bits <= 0 || !pattern) return;
+-    bool on = false;
+-    for (int i = 0; i < (bits + 7) / 8 && !on; i++) on = pattern[i] != 0;
+-    if (!on) return;
+-    static std::atomic<int64_t> last{0};
+-    int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+-    if (now - last.load() < 120) return;
+-    last = now;
++    if (pro_controller()) return;
++    MotorBits copy;
++    if (pattern && bits > 0) {
++        copy.length = std::min(bits, 120);
++        memcpy(copy.data, pattern, (copy.length + 7) / 8);
++    }
++    dispatch_async(dispatch_get_main_queue(), ^{ if (!pro_controller()) motorPlay(copy, false); });
++}
++void rumble_hold(bool on) {
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        static UIImpactFeedbackGenerator* g = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+-        [g impactOccurred];
++        if (!pro_controller()) return;
++        if (!on) { motorStop(); return; }
++        MotorBits full;
++        full.length = 120;
++        memset(full.data, 0xff, sizeof full.data);
++        motorPlay(full, true);
+     });
+ }
+-void rumble_hold(bool) {}
+-
+ // software keyboard (naming the save file, Tingle Tuner messages...)
+ void prompt_text(const std::u16string& initial, int max_len, std::function<void(bool ok, std::u16string text)> done) {
+     NSString* init = [NSString stringWithCharacters:(const unichar*)initial.data() length:initial.size()];
 diff --git a/runtime/src/ios/ios_shell.h b/runtime/src/ios/ios_shell.h
 index 2d0fc8c..8343094 100644
 --- a/runtime/src/ios/ios_shell.h
@@ -1512,7 +2151,7 @@ index 268ed45..ceb4ed5 100644
  TouchPad touch_pad() {
      std::lock_guard<std::mutex> lk(g_mu);
 diff --git a/runtime/src/mods/turbo.cpp b/runtime/src/mods/turbo.cpp
-index ae331b6..e7a7da1 100644
+index ae331b6..ab99975 100644
 --- a/runtime/src/mods/turbo.cpp
 +++ b/runtime/src/mods/turbo.cpp
 @@ -63,6 +63,9 @@ void f_025D57E0(Cpu* c);       // fopAcM_delete
@@ -1520,12 +2159,12 @@ index ae331b6..e7a7da1 100644
  namespace interp { bool hold_pass(); }
  
 +#ifdef WWHD_IOS
-+namespace gfx { void set_room_transition(bool active); }
++namespace gfx { void set_probe_mode(int mode); void set_room_transition(bool active); }
 +#endif
  namespace mods {
  namespace {
  const release::Data kOverlap{0x101F36CC};  // l_fopOvlpM_overlap[0] (fopOvlpM_IsPeek 025DBE00)
-@@ -256,6 +259,9 @@ void after_execute(Cpu* c, uint32_t execute_fn) {
+@@ -256,11 +259,17 @@ void after_execute(Cpu* c, uint32_t execute_fn) {
      static bool ovl = false;
      if (overlap_active() != ovl) {
          ovl = !ovl;
@@ -1535,3 +2174,11 @@ index ae331b6..e7a7da1 100644
          trace("overlap (fade) %s", ovl ? "starts" : "ends");
      }
      static int mode = 0;
+     if (event_mode() != mode) {
+         mode = event_mode();
++#ifdef WWHD_IOS
++        gfx::set_probe_mode(mode);
++#endif
+         LOG("[mods] event mode %d", mode);
+     }
+     // fast forward: the display clock runs faster (gx2_core.cpp), so whole frames come faster
