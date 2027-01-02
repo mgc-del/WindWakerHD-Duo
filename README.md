@@ -2,15 +2,19 @@
 
 # Wind Waker HD for iPhone Duo
 
-**Unofficial · iOS 16+ · ARM64 · Builder beta 3**
+**Unofficial · iOS 16+ · ARM64 · Builder beta 4**
 
 Build an IPA for iOS from your own US Wii U copy of The Legend of Zelda: The Wind Waker HD. On iPhone Duo, use a dual-screen layout for the TV and GamePad or choose Wii U Pro Controller mode for full-screen gameplay. The 60 FPS option interpolates between 30 game updates per second.
 
-[**Download Mac builder**](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.3/DuoBuilder-macOS.zip) · [Windows preview](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.3/DuoBuilder-Windows-preview.zip) · [Checksums](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.3/SHA256SUMS.txt)
+[**Download Mac builder**](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.4/DuoBuilder-macOS.zip) · [Windows preview](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.4/DuoBuilder-Windows-preview.zip) · [Checksums](https://github.com/mgc-del/WindWakerHD-Duo/releases/download/v0.1.0-beta.4/SHA256SUMS.txt)
 
 Your game stays on your computer. Even the lightweight IPA contains recompiled game code, so keep it private.
 
-## [What changed in beta 3](https://github.com/mgc-del/WindWakerHD-Duo/releases/tag/v0.1.0-beta.3)
+## [What changed in beta 4](https://github.com/mgc-del/WindWakerHD-Duo/releases/tag/v0.1.0-beta.4)
+
+Both builders now use the blue sailboat icon. The gameplay code is unchanged from beta 3.
+
+### Fixes carried over from beta 3
 
 - Opening **Items** in Pro Controller mode now keeps the picture steady. A hidden GamePad could briefly add black bars. Dual-screen layouts also switch framing faster.
 - Entering a room for the first time should show fewer gaps in the scenery. If the room is still rendering, the TV can briefly hold the last complete frame while the game and GamePad continue running.
